@@ -35,12 +35,15 @@ from kiro_crew.crew_log.emit_runtime import (
 )
 from kiro_crew.crew_log.emit_state import (
     _KIND,
+    _MAX_CARRY_LINKS,
     _MAX_OPEN_CREW_LOGS,
     _SRC_GATEWAY,
+    _carry_links,
     _creation_failed,
     _crew_log,
     _last_class,
     _lock,
+    _newest_carry,
     _note_eager,
     _repair_walked,
     _session_key_probe,
@@ -979,6 +982,7 @@ def _queue_slot_carry(session_id: str, slot: str, predecessor: str) -> None:
     """
     if not _session_key_probe:
         return
+    _note_carry_link(session_id, predecessor)
     if not predecessor:
         _start_carry_fold(session_id, slot)
         return
@@ -1005,10 +1009,54 @@ def _start_carry_fold(session_id: str, slot: str, refold: int = 0) -> None:
     *refold* counts the folds this carry already threw away (:data:`_CARRY_REFOLDS`).
     """
     try:
+        _note_newest_carry(session_id, slot)
         _submit_carry_fold(functools.partial(_fold_carry, session_id, slot, refold))
     except Exception as exc:
         # A pool shut down for exit: the slot's next new unit carries instead.
         _report("slot carry", exc, op="slot-carry")
+
+
+def _is_ancestor_locked(unit: str, of: str) -> bool:
+    """Whether *unit* is a strict ancestor of *of* by the openings' predecessor links."""
+    cur = _carry_links.get(of, "")
+    for _ in range(len(_carry_links)):
+        if not cur:
+            return False
+        if cur == unit:
+            return True
+        cur = _carry_links.get(cur, "")
+    return False
+
+
+def _note_carry_link(session_id: str, predecessor: str) -> None:
+    """Remember the predecessor *session_id*'s opening named, for :func:`_is_ancestor_locked`."""
+    with _lock:
+        _carry_links[session_id] = predecessor
+        _carry_links.move_to_end(session_id)
+        while len(_carry_links) > _MAX_CARRY_LINKS:
+            _carry_links.popitem(last=False)
+
+
+def _note_newest_carry(session_id: str, slot: str) -> None:
+    """Record *session_id* as *slot*'s newest queued carry unless it is an ancestor of it.
+
+    Carry starts reach the pool in writer-bucket order, not creation order, and header
+    stamps can step back, so only a predecessor link proves which unit is newer.
+    """
+    with _lock:
+        held = _newest_carry.get(slot)
+        if held is None or not _is_ancestor_locked(session_id, held):
+            _newest_carry[slot] = session_id
+
+
+def _newer_carry_queued(session_id: str, slot: str) -> bool:
+    """Whether a carry is queued for a unit of *slot* that descends from *session_id*.
+
+    That unit's carry folds every unit before it in its chain, this one included.
+    """
+    with _lock:
+        held = _newest_carry.get(slot)
+        return held is not None and _is_ancestor_locked(session_id, held)
 
 
 def _submit_carry_fold(job: "Callable[[], None]") -> None:
@@ -1112,7 +1160,19 @@ def _fold_carry(session_id: str, slot: str, refold: int = 0) -> None:
     newest check to the fold (``store.held_listing``): the slot's units, their order, each
     fold's unit list (computed once, and folded exactly as listed) and the tails. A store
     that cannot be listed whole, or a read under it that fails, stands the carry down.
+
+    A carry whose slot already queued the carry of a unit descended from it is skipped
+    before any read
+    (:func:`_newer_carry_queued`): :func:`_still_slots_newest` would stand it down after
+    a walk of the whole slot, and a slot with thousands of units makes that walk minutes.
     """
+    if _newer_carry_queued(session_id, slot):
+        logger.debug(
+            "session log %s: slot %s queued a newer unit's carry, which carries it instead",
+            session_id,
+            slot,
+        )
+        return
     entered = False
     try:
         from kiro_crew.crew_log import store

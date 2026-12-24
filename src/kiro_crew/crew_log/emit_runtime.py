@@ -28,6 +28,7 @@ from kiro_crew.crew_log.emit_state import (
     _MAX_OPEN_CREW_LOGS,
     _SRC_ACP,
     _SRC_GATEWAY,
+    _carry_links,
     _child_closers_owed,
     _child_origin,
     _creation_failed,
@@ -37,6 +38,7 @@ from kiro_crew.crew_log.emit_state import (
     _last_class,
     _last_config,
     _lock,
+    _newest_carry,
     _note_eager,
     _open,
     _repair_walked,
@@ -396,6 +398,8 @@ def reset_caches(*, limits: "WriterLimits | None" = None) -> None:
         _child_origin.clear()
         _child_closers_owed.clear()
         _creation_failed.clear()
+        _newest_carry.clear()
+        _carry_links.clear()
         # Imported here: the writer modules stay off the gateway boot path.
         from kiro_crew.crew_log import late_writes, writer_groups
 
