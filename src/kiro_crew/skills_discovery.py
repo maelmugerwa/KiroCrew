@@ -38,6 +38,7 @@ from kiro_crew.dep_sync import normalize as normalize_distribution_name
 from kiro_crew.platform_compat_links import is_link_or_junction, strip_extended_length_prefix
 from kiro_crew.release_channel import distribution_name
 from kiro_crew.security import is_sensitive_path, is_sensitive_resolved_path
+from kiro_crew.security.paths_targets import held_decision_roots
 from kiro_crew.skill_runtime import catalog as _catalog
 
 #: The facade's logger, so a filter or a capture on ``kiro_crew.skills`` sees these records.
@@ -884,9 +885,13 @@ def _iter_skill_files(
     # order, so links sharing a target keep the same canonical skill key.
     stack = [base]
     pending: dict[Path, Future[tuple[str | None, list[Path], Path | None]]] = {}
-    with ThreadPoolExecutor(
-        max_workers=_CATALOG_READ_WORKERS, thread_name_prefix="skill-walk"
-    ) as pool:
+    # One anchor resolution for the walk's gate checks, not two per folder.
+    with (
+        held_decision_roots(),
+        ThreadPoolExecutor(
+            max_workers=_CATALOG_READ_WORKERS, thread_name_prefix="skill-walk"
+        ) as pool,
+    ):
         while stack:
             for directory in reversed(stack):
                 if len(pending) >= _CATALOG_READ_BATCH:

@@ -1,0 +1,2 @@
++25
+`paths_targets.held_decision_roots` resolves the gate's anchor roots once for a bulk walk, and `_decision_roots(inline=True)` returns them inside it. The skill catalog walk asked for them twice per folder (once for the folder, once for its SKILL.md): on a host with 828 skills that was about 1.1 of the walk's 2.4 CPU-seconds. Outside a block every decision still resolves its own. The facade's type-checking import names the two new owner names.
