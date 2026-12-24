@@ -1694,6 +1694,9 @@ def _glob_matches(pattern: str, resource: str, *, unread: bool) -> bool:
     """
     if _UNREAD_GLOB_CHARACTERS.intersection(pattern):
         return unread
+    if "*" not in pattern and "?" not in pattern:
+        # One session's projection pairs about 87,000 exact names, far past the memo.
+        return pattern == resource
     if len(pattern) > _MEMO_MAX_CHARS or len(resource) > _MEMO_MAX_CHARS:
         return _glob_match_steps(pattern, resource)[0]
     return _read_glob_matches(pattern, resource)

@@ -77,8 +77,21 @@ def test_the_memoized_answer_is_the_matchers_own_for_every_pair():
                 expected = guard._glob_match_steps(pattern, resource)[0]
                 assert guard._glob_matches(pattern, resource, unread=not expected) is expected
     info = guard._read_glob_matches.cache_info()
-    assert info.hits == info.misses == len(_PATTERNS) * len(_RESOURCES)
+    globs = [p for p in _PATTERNS if "*" in p or "?" in p]
+    assert info.hits == info.misses == len(globs) * len(_RESOURCES)
     assert info.maxsize is not None, "the cache is bounded"
+
+
+def test_an_exact_name_is_compared_and_never_reaches_the_memo():
+    """A pattern with no ``*`` or ``?`` answers as the matcher does, by equality,
+    so a projection's many exact grants cannot evict the memo's globs."""
+    guard = importlib.import_module("kiro_crew.acp.batch_guard")
+    guard._read_glob_matches.cache_clear()
+    for pattern in ["x/y", "", "kirocrew-work/work_report", "a.b/c", "s/" + "t" * 300]:
+        for resource in [*_RESOURCES, pattern, pattern + "x", "aXb/c"]:
+            expected = guard._glob_match_steps(pattern, resource)[0]
+            assert guard._glob_matches(pattern, resource, unread=not expected) is expected
+    assert guard._read_glob_matches.cache_info().currsize == 0
 
 
 def test_an_unread_pattern_still_answers_the_callers_side_and_is_not_cached():
