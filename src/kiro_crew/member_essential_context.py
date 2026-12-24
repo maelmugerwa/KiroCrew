@@ -26,6 +26,7 @@ from kiro_crew.config.paths import project_agents_dir, spec_dir_for
 from kiro_crew.file_uri import file_uri_path_text, is_windows_drive_uri
 from kiro_crew.frontmatter import STEERING_LOADER, split_frontmatter
 from kiro_crew.hooks import FileTooLargeError, safe_read_file_bytes_nolink, validate_file_path
+from kiro_crew.member_essential_roots import _open_workspaces, _RootTable
 from kiro_crew.platform_compat import first_linked_ancestor, is_link_or_junction
 from kiro_crew.session_work_dir import DERIVED_NAME_RE
 from kiro_crew.validation import is_registered_agent_name
@@ -215,7 +216,6 @@ def _is_consolidation_run_dir(name: str) -> bool:
     return name.startswith("memory-consolidation_") and DERIVED_NAME_RE.match(name) is not None
 
 
-_RootTable = tuple[list[Path], list[Path], dict[Path, Path]]
 #: The root table of the one :func:`documents_for_member` read running on this
 #: context, or ``None`` outside one.
 _managed_roots: contextvars.ContextVar[_RootTable | None] = contextvars.ContextVar(
@@ -298,28 +298,10 @@ def _refuse_managed_source(path: Path, *, discovery: bool = False) -> None:
 
 def _refuse_managed_candidate(path: Path, table: _RootTable, *, discovery: bool = False) -> None:
     """:func:`_refuse_managed_source` against one already-read root *table*."""
-    roots, workspaces, resolved_roots = table
+    roots, _workspaces, resolved_roots = table
     candidate = Path(os.path.abspath(path))
     in_workspace = False
-    for workspace in workspaces:
-        workspace = resolved_roots[workspace]
-        admin_overlap = False
-        for admin in roots:
-            admin = resolved_roots[admin]
-            if admin.is_relative_to(workspace):
-                admin_overlap = True
-            elif workspace.is_relative_to(admin):
-                top = workspace.relative_to(admin).parts[0].casefold()
-                if top in {
-                    "members",
-                    "member-rules",
-                    "member-records",
-                    "backups",
-                    "trust",
-                } or top.startswith(("memory", "lessons")):
-                    admin_overlap = True
-        if admin_overlap:
-            continue
+    for workspace in _open_workspaces(table):
         if candidate.is_relative_to(workspace):
             parts = candidate.relative_to(workspace).parts
             if (
