@@ -60,6 +60,14 @@ _open: "OrderedDict[str, Any]" = OrderedDict()
 #: not recover on its own.
 _creation_failed: "set[str]" = set()
 
+#: slot -> the unit whose carry was handed to the fold pool last, unless that unit is an
+#: ancestor of the one already held. A queued carry of an ancestor of it skips its read.
+_newest_carry: "dict[str, str]" = {}
+
+#: unit -> the predecessor its opening named, for the ancestor test above. Bounded.
+_carry_links: "OrderedDict[str, str]" = OrderedDict()
+_MAX_CARRY_LINKS = 4096
+
 
 #: session -> the last request configuration written for it, as a comparable
 #: tuple. ``request/configured`` is a CHANGE record: rewriting an identical
