@@ -218,15 +218,21 @@ def _resolve_spec_path(name: str, agents_dir: Path | None, *, follow_pin: bool) 
     declared_matches: list[Path] = []
     fallbacks: list[Path] = []
     for spec_path in iter_agent_spec_files(agents_dir):
-        if not _spec_path_is_safe(spec_path, agents_dir):
-            continue
         try:
+            probe = platform_compat.stat_unless_absent(spec_path, follow_symlinks=False)
+            if probe is None or stat.S_ISLNK(probe.st_mode):
+                continue
             scanned = _scanned_name(spec_path)
         except (OSError, ValueError):
             continue
         if scanned is None:
             continue
         (declared,) = scanned
+        if declared != name and spec_path not in direct:
+            continue
+        # The full gate resolves the path, so it runs only on the specs that can answer.
+        if not _spec_path_is_safe(spec_path, agents_dir):
+            continue
         if declared == name:
             declared_matches.append(spec_path)
         elif spec_path in direct:

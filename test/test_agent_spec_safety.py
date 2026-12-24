@@ -662,3 +662,35 @@ def test_a_renamed_spec_that_declares_the_name_still_resolves(tmp_path):
     renamed.write_text(json.dumps({"name": "reviewer-agent"}), encoding="utf-8")
 
     assert agent_spec_path("reviewer-agent", agents_dir=tmp_path) == renamed
+
+
+def test_the_spec_gate_runs_only_on_specs_that_can_answer(tmp_path, monkeypatch):
+    """The path gate resolves each path it judges, so a lookup judges only the
+    specs whose declared name or filename matches, not every spec in the folder."""
+    import kiro_crew.agent as agent_mod
+
+    for i in range(5):
+        (tmp_path / f"other-{i}.json").write_text(json.dumps({"name": f"other-{i}"}), "utf-8")
+    wanted = tmp_path / "wanted.json"
+    wanted.write_text(json.dumps({"name": "wanted"}), encoding="utf-8")
+    judged: list[Path] = []
+    real = agent_mod._spec_path_is_safe
+    monkeypatch.setattr(
+        agent_mod, "_spec_path_is_safe", lambda p, d: judged.append(p) or real(p, d)
+    )
+
+    assert agent_mod.agent_spec_path("wanted", agents_dir=tmp_path) == wanted
+    assert judged == [wanted]
+
+
+@requires_symlinks
+def test_a_linked_spec_that_declares_the_name_is_not_answered(tmp_path):
+    from kiro_crew.agent_parts.spec_lookup import agent_spec_path
+
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    target = tmp_path / "elsewhere.json"
+    target.write_text(json.dumps({"name": "wanted"}), encoding="utf-8")
+    (agents / "wanted.json").symlink_to(target)
+
+    assert agent_spec_path("wanted", agents_dir=agents) is None
