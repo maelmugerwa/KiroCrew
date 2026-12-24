@@ -129,3 +129,27 @@ def test_a_session_start_read_builds_one_root_table(env, monkeypatch, read):
     assert read_what_was_asked(call(env))
     # The strict table a template lookup reads for its own fence is counted apart.
     assert built.count({}) == 1, built
+
+
+def test_one_table_works_out_its_open_workspaces_once(monkeypatch, tmp_path):
+    admin = tmp_path / "crew"
+    managed = admin / "memory-ws"
+    plain = tmp_path / "project"
+    table = ([admin], [managed, plain], {admin: admin, managed: managed, plain: plain})
+    asked = Counter()
+    real = Path.is_relative_to
+
+    def counting(self, other):
+        asked[(self, other)] += 1
+        return real(self, other)
+
+    monkeypatch.setattr(Path, "is_relative_to", counting)
+    assert mec._open_workspaces(table) == [plain]
+    asked.clear()
+    for name in ("a", "b", "c"):
+        mec._refuse_managed_candidate(plain / name, table)
+    with pytest.raises(mec._ManagedEssentialSourceError):
+        mec._refuse_managed_candidate(plain / "memory" / "x", table)
+    # The workspace-against-admin-root pairs are not asked again per candidate.
+    assert not [pair for pair in asked if pair[0] in (managed, plain)]
+    assert mec._open_workspaces(table) is mec._open_workspaces(table)
