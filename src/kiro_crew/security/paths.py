@@ -1253,7 +1253,9 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _report_expiry_pin,
         _resolved_root_key,
         _spelling_forms,
+        _walk_roots,
         caller_canonicalised,
+        held_decision_roots,
     )
     from kiro_crew.security.paths_wsl_profiles import (  # noqa: F401
         _ANY_PROFILE,

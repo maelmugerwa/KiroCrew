@@ -1215,8 +1215,31 @@ def _decision_roots(*, inline: bool = False) -> _ResolvedRoots:
     roots are still fresh for each one. *inline* is :func:`_home_dir_targets`'s.
     """
     if inline:
-        return _resolve_root_anchors(str(Path.home()))
+        held = _walk_roots.get()
+        return held if held is not None else _resolve_root_anchors(str(Path.home()))
     return _resolved_root_key()
+
+
+#: The anchors :func:`held_decision_roots` resolved for the block in progress, or ``None``.
+_walk_roots: ContextVar[_ResolvedRoots | None] = ContextVar("_walk_roots", default=None)
+
+
+@contextmanager
+def held_decision_roots() -> Iterator[None]:
+    """Inside, each inline decision uses the anchors resolved once on entry.
+
+    For one bulk walk off the event loop whose decisions all run within about a
+    second, such as the skill catalog walk. A stall on entry holds nothing.
+    """
+    try:
+        roots: _ResolvedRoots | None = _resolve_root_anchors(str(Path.home()))
+    except PathResolutionStalled:
+        roots = None
+    token = _walk_roots.set(roots)
+    try:
+        yield
+    finally:
+        _walk_roots.reset(token)
 
 
 def _home_dir_targets(
