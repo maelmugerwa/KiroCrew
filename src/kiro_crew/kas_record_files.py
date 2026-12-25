@@ -79,36 +79,52 @@ def _held(session_id: str) -> bool:
     return pid_exists(pid)
 
 
-def _owns_dependents(bucket: Path, session_id: str) -> bool:
+def _owns_dependents(
+    bucket: Path, session_id: str, owners: dict[Path, frozenset[str] | None]
+) -> bool:
     """Whether the bucket holds something the engine's delete would cascade to.
 
     A ``workflows/`` directory, or an index row whose ``ownerSessionId`` is this id.
-    An index it cannot read counts as one: only the engine can tell then.
+    An index it cannot read counts as one: only the engine can tell then. *owners*
+    caches each bucket's owner ids, so one sweep reads a bucket's index once.
     """
     if (bucket / "workflows").exists():
         return True
+    if bucket not in owners:
+        owners[bucket] = _index_owners(bucket)
+    named = owners[bucket]
+    return named is None or session_id in named
+
+
+def _index_owners(bucket: Path) -> frozenset[str] | None:
+    """Every ``ownerSessionId`` in the bucket's index, or ``None`` when it cannot be read."""
     index = bucket / ".index" / "index.json"
     try:
         data = json.loads(index.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return False
+        return frozenset()
     except (OSError, ValueError):
-        return True
+        return None
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, list):
-        return True
-    return any(_names_owner(entry, session_id) for entry in entries)
+        return None
+    found: set[str] = set()
+    _collect_owners(entries, found)
+    return frozenset(found)
 
 
-def _names_owner(node: object, session_id: str) -> bool:
-    """Whether an ``ownerSessionId`` anywhere in *node* is *session_id*."""
-    if isinstance(node, dict):
-        if node.get("ownerSessionId") == session_id:
-            return True
-        return any(_names_owner(v, session_id) for v in node.values())
-    if isinstance(node, list):
-        return any(_names_owner(v, session_id) for v in node)
-    return False
+def _collect_owners(node: object, found: set[str]) -> None:
+    """Add every ``ownerSessionId`` string anywhere in *node* to *found*."""
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            owner = item.get("ownerSessionId")
+            if isinstance(owner, str):
+                found.add(owner)
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
 
 
 def _locate(root: Path, wanted: Collection[str]) -> tuple[dict[str, Path], set[str]] | None:
@@ -164,6 +180,7 @@ def delete_unheld(session_ids: Collection[str]) -> dict[str, str]:
     if located is None:
         return answers
     found, unsure = located
+    owners: dict[Path, frozenset[str] | None] = {}
     for sid in wanted:
         try:
             if _held(sid):
@@ -182,7 +199,7 @@ def delete_unheld(session_ids: Collection[str]) -> dict[str, str]:
                 continue
             if bucket.resolve(strict=True).parent != real_root:
                 continue
-            if _owns_dependents(bucket, sid):
+            if _owns_dependents(bucket, sid, owners):
                 continue
             checked = target.lstat()
             # ``expect``: the directory checked above, not one put at its path since.
