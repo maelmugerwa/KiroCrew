@@ -259,3 +259,29 @@ async def test_an_id_that_is_not_a_kas_session_id_goes_to_the_engine(tmp_path, k
 async def test_no_store_on_disk_sends_everything_to_the_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(kas_record_files, "kiro_home", lambda: tmp_path / "no-kiro")
     assert await _sweep(tmp_path, _FREE) == [_FREE]
+
+
+@pytest.mark.asyncio
+async def test_one_sweep_reads_each_bucket_index_once(tmp_path, kiro, monkeypatch):
+    """A sweep of many ids in one bucket parses that bucket's index once, not once per id."""
+    sids = [f"sess_1111111{n}-2222-4333-8444-555555555555" for n in range(3)]
+    for sid in sids:
+        _record(kiro, sid)
+    child = {"id": "sess_99999999-2222-4333-8444-555555555555", "ownerSessionId": sids[0]}
+    index = kiro / "sessions" / _BUCKET / ".index" / "index.json"
+    data = json.loads(index.read_text())
+    data["entries"].append(child)
+    index.write_text(json.dumps(data))
+    reads: list[Path] = []
+    real = Path.read_text
+
+    def counted(self: Path, *args, **kwargs):
+        if self == index:
+            reads.append(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    assert await _sweep(tmp_path, *sids) == [sids[0]]
+    assert len(reads) == 1
+    assert (kiro / "sessions" / _BUCKET / sids[0]).exists()
+    assert not (kiro / "sessions" / _BUCKET / sids[1]).exists()
