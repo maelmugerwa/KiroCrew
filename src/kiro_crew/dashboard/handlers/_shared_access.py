@@ -296,6 +296,12 @@ async def require_owner_dashboard_request(
 
     if is_owner_dashboard_request(request):
         return None
+    # Set only by an ``/api/rsi/*`` route, after it placed the caller in an enrolled
+    # RSI session by kernel ancestry, and only to the one operation that route runs.
+    from kiro_crew.rsi_control import GRANT_KEY as _RSI_GRANT
+
+    if request.get(_RSI_GRANT) == operation:
+        return None
 
     # SEL is warmed at gateway startup (sel.warm_sel_singleton), so this
     # ``log_api_access`` only enqueues to the writer thread — no thread hop

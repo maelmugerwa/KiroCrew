@@ -29,6 +29,10 @@ from kiro_crew.apps.builtin_host_grants import (
 # single source of truth.
 _STRICT_INTERNAL_API_PATHS = frozenset(
     {
+        # RSI control (``dashboard/handlers/rsi_control.py``). The secret only
+        # reaches the route; the handler names the caller by kernel ancestry and
+        # admits the owner or an enrolled RSI session.
+        "/api/rsi",
         "/api/send-message",
         "/api/delete-message",
         "/api/update-message",

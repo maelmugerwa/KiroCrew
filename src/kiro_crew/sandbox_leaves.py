@@ -736,6 +736,10 @@ _CREW_READONLY_LEAVES: tuple[str, ...] = (
     # The owner's per-folder project-hooks choice. Same class: a writable record
     # lets a prompt-injected agent turn a checkout's own spec hooks on for itself.
     "project_hooks_consent.json",
+    # The RSI enrollment and journal: an agent that could write them would enroll
+    # itself or rewrite an undo. Only the gateway writes them.
+    "rsi_control.json",
+    "rsi-control",
     # The owner's credential-redaction switch. Same class as the consent
     # records above: a writable record lets a prompt-injected agent switch off
     # the credential pass in the owner's dashboard file viewer, the one surface
@@ -1193,6 +1197,9 @@ _CREW_CHILD_WITHHELD_LEAVES: tuple[str, ...] = (
     "shared_crew_preview.json",
     "ssh_auth_sock_consent.json",
     "project_hooks_consent.json",
+    # The RSI journal holds MCP server specs, env values included.
+    "rsi_control.json",
+    "rsi-control",
     "credential_redaction.json",
     # The paid-AWS consent grant. Unlike its sibling consent records this one stores
     # IDENTIFIERS as well as a decision -- ``Grant.to_dict`` writes ``account`` and

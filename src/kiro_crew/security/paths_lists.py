@@ -712,6 +712,11 @@ _CREW_SECRET_LEAVES: list[str] = [
     "shared_crew_preview.json",
     "ssh_auth_sock_consent.json",
     "project_hooks_consent.json",
+    # RSI control (``rsi_control``): the enrollment record names the sessions that may
+    # run owner-only changes, and the journal holds each change and its undo. An agent
+    # that could write either would enroll itself or rewrite an undo.
+    "rsi_control.json",
+    "rsi-control",
     # The owner's credential-redaction switch. Same class of control as the
     # consent records above: the record is what AUTHORIZES the credential scrubber
     # to stand down in the owner's dashboard file viewer (the one surface it

@@ -423,6 +423,7 @@ async def api_lessons_create(request: web.Request) -> web.Response:
     # would misread the person's own learn_add as automatic.
     from kiro_crew.memory_origin_gate import configured_mode as _origin_mode
     from kiro_crew.memory_origin_gate import gate_learn_add, record_origin_gate
+    from kiro_crew import rsi_control as _rsi_control
     from kiro_crew.messaging.link import is_channel_session_key
 
     lesson_source = "user_explicit"
@@ -451,6 +452,10 @@ async def api_lessons_create(request: web.Request) -> web.Response:
         written_by = member_stamp(member_person, member_key)
         lesson_source, applies, negative = LESSON_SOURCE_MEMBER_TIP, LESSON_APPLIES_ON_TOPIC, None
         category = "knowledge" if category == "preference" else category
+    elif request.get(_rsi_control.LESSON_GRANT_KEY) is True:
+        # An enrolled RSI session's write through ``/api/rsi/lessons``: it keeps the
+        # tier it asked for and carries its own source, so it never ranks as user-taught.
+        lesson_source = _rsi_control.LESSON_SOURCE
     elif (
         origin_mode != "off"
         and request.get("internal_auth") is True

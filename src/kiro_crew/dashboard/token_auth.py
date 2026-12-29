@@ -711,6 +711,17 @@ def token_auth_middleware(
                         memory_refusal = await private_chat_route_refusal(request)
                         if memory_refusal is not None:
                             return memory_refusal
+                    # The secret proves only that the caller runs on this machine.
+                    # A process inside a chat session's own process tree acts as
+                    # that session, whatever it declares: so reading the secret
+                    # file gives a chat shell no more than its own session has.
+                    if not _ipc_granted:
+                        from kiro_crew.dashboard.token_auth_session_tree import bind_to_session_tree
+
+                        request, _tree_refusal = await bind_to_session_tree(request)
+                        if _tree_refusal is not None:
+                            _log_auth(request, "internal", "denied", _tree_refusal)
+                            return _deny(request, "Forbidden", "session_tree_mismatch")
                     # Derive the app identity ONCE, here, so every ownership
                     # check downstream sees it. The secret proves
                     # the call came from inside, not who made it, so identity
