@@ -23,6 +23,7 @@ mounts read-only for an agent shell. Only the gateway writes them.
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import secrets
@@ -107,8 +108,50 @@ def enrolled_sessions(now: float | None = None) -> dict[str, dict[str, Any]]:
     return out
 
 
+#: Cron jobs whose runs may be enrolled as one, and the row key their enrollment uses.
+CRON_JOBS_ALLOWED = ("f0a35d16",)
+CRON_JOB_PREFIX = "cron-job:"
+_CRON_SESSION = re.compile(r"cron:([0-9a-f]{8}):[0-9a-f]{4,32}")
+
+
+def cron_job_of(key: str | None) -> str | None:
+    """The cron job id of a cron run's session key, else ``None``."""
+    m = _CRON_SESSION.fullmatch(key or "")
+    return m.group(1) if m else None
+
+
 def is_enrolled(key: str | None) -> bool:
-    return bool(key) and key in enrolled_sessions()
+    if not key or key.startswith(CRON_JOB_PREFIX):
+        return False
+    live = enrolled_sessions()
+    job = cron_job_of(key)
+    return key in live or (job is not None and CRON_JOB_PREFIX + job in live)
+
+
+def expiry_of(key: str | None) -> float:
+    """When *key*'s power lapses: its own row, or its cron job's; 0 when not enrolled."""
+    live = enrolled_sessions()
+    job = cron_job_of(key)
+    row = live.get(key or "") or (live.get(CRON_JOB_PREFIX + job) if job else None) or {}
+    return float(row.get("expires_at", 0))
+
+
+def enroll_cron_job(job: str, *, by: str, expires_at: float) -> dict[str, Any]:
+    """Enroll every run of cron *job* until *expires_at*. Raises ``ValueError``."""
+    if job not in CRON_JOBS_ALLOWED:
+        raise ValueError(f"cron job {job!r} may not be enrolled")
+    now = _now()
+    if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool) or not now + 60 <= expires_at <= now + MAX_TTL_SECS:
+        raise ValueError("expires_at must be between 1 minute and the longest enrollment from now")
+    with _LOCK:
+        sessions = enrolled_sessions(now)
+        key = CRON_JOB_PREFIX + job
+        if key not in sessions and len(sessions) >= MAX_SESSIONS:
+            raise ValueError(f"at most {MAX_SESSIONS} sessions may be enrolled")
+        row = {"enrolled_at": now, "expires_at": float(expires_at), "by": by, "cron_job": job}
+        sessions[key] = row
+        _write_enrollment(sessions)
+    return row
 
 
 def _write_enrollment(sessions: dict[str, dict[str, Any]]) -> None:
@@ -122,6 +165,8 @@ def enroll(key: str, *, by: str, ttl_secs: int = DEFAULT_TTL_SECS) -> dict[str, 
     """Enroll *key*, or renew it. Raises ``ValueError`` past :data:`MAX_SESSIONS`."""
     if not isinstance(key, str) or not key or len(key) > 256:
         raise ValueError("session key is required")
+    if key.startswith(CRON_JOB_PREFIX):
+        raise ValueError("enroll a cron job with enroll_cron_job")
     ttl = max(60, min(int(ttl_secs), MAX_TTL_SECS))
     now = _now()
     with _LOCK:

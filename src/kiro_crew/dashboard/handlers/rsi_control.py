@@ -437,7 +437,7 @@ async def run_change(
     op = _ops()[op_name]
     rc.journal_key()  # no signing key, no change: a change that cannot be journaled is refused
     refusal = _refusal(op_name, body, match_info, actor)
-    if refusal is None and actor != "owner" and op_name in ("hooks.update", "hooks.delete", "hooks.toggle"):
+    if refusal is None and actor not in ("owner", "host") and op_name in ("hooks.update", "hooks.delete", "hooks.toggle"):
         refusal = _guard_hook_refusal(await _snapshot("hooks", request), match_info.get("hook_id", ""))
     if refusal is not None:
         return refusal, {}
@@ -698,6 +698,35 @@ async def api_rsi_journal(request: web.Request) -> web.Response:
     return web.json_response({"entries": rc.redact(rc.journal_state()), "unverified_rows": rc.journal_unverified()})
 
 
+async def _enroll_cron_job(request: web.Request, actor: str, body: dict[str, Any]) -> web.Response:
+    """POST ``{"cron_job", "expires_at"}`` enrolls every run of that job; DELETE ``{"cron_job"}`` removes it.
+
+    Only the owner or an enrolled chat sets it, never past the setter's own expiry,
+    and only the owner replaces a live one.
+    """
+    job = body.get("cron_job")
+    if not isinstance(job, str) or job not in rc.CRON_JOBS_ALLOWED:
+        return _deny("rsi_cron_job_refused", detail=f"only {', '.join(rc.CRON_JOBS_ALLOWED)} may be enrolled")
+    key = rc.CRON_JOB_PREFIX + job
+    if request.method == "DELETE":
+        ok = await asyncio.to_thread(rc.unenroll, key)
+        row: dict[str, Any] = {"removed": ok}
+    else:
+        exp = body.get("expires_at")
+        if actor != "owner":
+            if key in rc.enrolled_sessions():
+                return _deny("rsi_no_renew", detail="an RSI session may not renew or extend an enrollment")
+            if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp > rc.expiry_of(actor):
+                return _deny("rsi_no_renew", detail="a cron job may not outlive the session that enrolls it")
+        try:
+            row = await asyncio.to_thread(rc.enroll_cron_job, job, by=actor, expires_at=exp)
+        except ValueError as exc:
+            return _deny("rsi_enroll_refused", status=409, detail=str(exc))
+    rc.append_journal({"id": rc.new_entry_id(), "at": rc.at_iso(), "actor": actor, "op": f"enroll.cron.{request.method.lower()}", "session_key": key, "status": 200})
+    _sel(caller=actor, operation=f"rsi_control.enroll.cron.{request.method.lower()}", outcome="granted", resources=key)
+    return web.json_response({"ok": True, "cron_job": job, **row})
+
+
 async def api_rsi_enroll(request: web.Request) -> web.Response:
     """POST enrolls ``{"session_key", "ttl_secs"}``; DELETE removes ``{"session_key"}``.
 
@@ -710,6 +739,11 @@ async def api_rsi_enroll(request: web.Request) -> web.Response:
     body, err = await _read_body(request)
     if err is not None:
         return err
+    if rc.cron_job_of(actor) is not None:
+        return _deny("rsi_cron_cannot_enroll", detail="a cron run may not enroll, renew or remove anything")
+    job = (body or {}).get("cron_job")
+    if job is not None:
+        return await _enroll_cron_job(request, str(actor), body or {})
     key = (body or {}).get("session_key")
     if not isinstance(key, str) or not key:
         return _deny("rsi_session_key_required", status=400)
@@ -724,7 +758,7 @@ async def api_rsi_enroll(request: web.Request) -> web.Response:
             if actor != "owner":
                 if key == actor or rc.is_enrolled(key):
                     return _deny("rsi_no_renew", detail="an RSI session may not renew or extend an enrollment")
-                left = int(rc.enrolled_sessions().get(str(actor), {}).get("expires_at", 0) - rc._now())
+                left = int(rc.expiry_of(str(actor)) - rc._now())
                 if left < 60:
                     return _deny("rsi_no_renew", detail="the enrolling session has under a minute left")
                 ttl = min(ttl, left)

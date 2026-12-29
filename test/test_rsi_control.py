@@ -754,3 +754,61 @@ def test_guard_hooks_are_refused_to_rsi():
     assert h._guard_hook_refusal(hooks, "b").status == 403
     assert h._guard_hook_refusal(hooks, "c") is None
     assert h._guard_hook_refusal(hooks, "missing") is None
+
+
+CRON_RUN = "cron:f0a35d16:38474a1b"
+
+
+def test_cron_session_keys_name_their_job():
+    assert rc.cron_job_of(CRON_RUN) == "f0a35d16"
+    for key in ("cron:f0a35d16", "cron-job:f0a35d16", "subagent:0ac8d2d5ca66f3cf", "dashboard:chat-1-2", "xcron:f0a35d16:aa"):
+        assert rc.cron_job_of(key) is None
+
+
+def test_a_cron_job_enrollment_covers_its_runs_until_it_lapses(home, monkeypatch):
+    now = rc._now()
+    rc.enroll_cron_job("f0a35d16", by="owner", expires_at=now + 3600)
+    assert rc.is_enrolled(CRON_RUN) and rc.is_enrolled("cron:f0a35d16:ffff0000")
+    assert not rc.is_enrolled("cron:91145ed2:38474a1b")
+    assert not rc.is_enrolled("cron-job:f0a35d16")
+    assert not rc.is_enrolled("subagent:0ac8d2d5ca66f3cf")
+    with pytest.raises(ValueError):
+        rc.enroll_cron_job("91145ed2", by="owner", expires_at=now + 3600)
+    with pytest.raises(ValueError):
+        rc.enroll("cron-job:f0a35d16", by="owner")
+    monkeypatch.setattr(rc, "_now", lambda: now + 7200)
+    assert not rc.is_enrolled(CRON_RUN)
+
+
+def test_an_enrolled_chat_sets_the_cron_job_only_within_its_own_expiry(home, monkeypatch):
+    rc.enroll(RSI, by="owner", ttl_secs=7200)
+    mine = rc.expiry_of(RSI)
+
+    def call(method, body, who=RSI):
+        app, _ = _app(monkeypatch, (who, "attested"))
+        return asyncio.run(_call(app, method, "/api/rsi/enroll", body))[0]
+
+    assert call("POST", {"cron_job": "f0a35d16", "expires_at": mine + 60}) == 403
+    assert call("POST", {"cron_job": "91145ed2", "expires_at": mine - 60}) == 403
+    assert call("POST", {"cron_job": "f0a35d16"}) == 403
+    assert call("POST", {"cron_job": "f0a35d16", "expires_at": mine - 60}) == 200
+    assert rc.is_enrolled(CRON_RUN) and rc.expiry_of(CRON_RUN) == mine - 60
+    assert call("POST", {"cron_job": "f0a35d16", "expires_at": mine - 30}) == 403
+    assert rc.expiry_of(CRON_RUN) == mine - 60
+
+
+def test_a_cron_run_can_never_enroll_renew_or_remove(home, monkeypatch):
+    rc.enroll_cron_job("f0a35d16", by="owner", expires_at=rc._now() + 3600)
+    rc.enroll(RSI, by="owner")
+
+    def call(method, body):
+        app, _ = _app(monkeypatch, (CRON_RUN, "attested"))
+        return asyncio.run(_call(app, method, "/api/rsi/enroll", body))[0]
+
+    exp = rc.expiry_of(CRON_RUN)
+    assert call("POST", {"cron_job": "f0a35d16", "expires_at": exp + 60}) == 403
+    assert call("POST", {"session_key": "dashboard:next"}) == 403
+    assert call("POST", {"session_key": CRON_RUN}) == 403
+    assert call("DELETE", {"session_key": RSI}) == 403
+    assert call("DELETE", {"cron_job": "f0a35d16"}) == 403
+    assert rc.expiry_of(CRON_RUN) == exp and rc.is_enrolled(RSI) and not rc.is_enrolled("dashboard:next")
