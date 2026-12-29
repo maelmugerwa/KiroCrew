@@ -17,6 +17,8 @@ ancestry, so this script sends no session key.
     rsi_control.py lesson-remove '<exact rule>' [--negative '<text>']   (its undo adds it back)
     rsi_control.py enroll <session_key> [--ttl-secs N]
     rsi_control.py unenroll <session_key>
+    rsi_control.py enroll-cron <job_id> <expires_at epoch>   (every run of that cron job)
+    rsi_control.py unenroll-cron <job_id>
     rsi_control.py undo <journal id> | --all
 
 Environment: ``KIROCREW_HOME`` (default ``~/.kiro/crew``), ``KIROCREW_PORT``
@@ -137,6 +139,10 @@ def main(argv: list[str]) -> int:
         status, out = call("POST", "/api/rsi/enroll", body)
     elif cmd == "unenroll":
         status, out = call("DELETE", "/api/rsi/enroll", {"session_key": args[0]})
+    elif cmd == "enroll-cron":
+        status, out = call("POST", "/api/rsi/enroll", {"cron_job": args[0], "expires_at": float(args[1])})
+    elif cmd == "unenroll-cron":
+        status, out = call("DELETE", "/api/rsi/enroll", {"cron_job": args[0]})
     elif cmd == "undo":
         body = {"all": True} if args == ["--all"] else {"id": args[0]}
         status, out = call("POST", "/api/rsi/undo", body)
