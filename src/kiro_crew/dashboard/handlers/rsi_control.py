@@ -414,6 +414,17 @@ async def _response_json(resp: web.StreamResponse) -> Any:
     return None
 
 
+GUARD_HOOK_PREFIXES = ("self-run-guard", "stop-guard")
+
+
+def _guard_hook_refusal(hooks: dict[str, dict[str, Any]], hook_id: str) -> web.Response | None:
+    """An RSI session may not edit, turn off or delete a guard hook, whoever made it."""
+    name = str((hooks.get(hook_id) or {}).get("name") or "")
+    if name.casefold().startswith(GUARD_HOOK_PREFIXES):
+        return _deny("rsi_guard_hook", detail=f"'{name}' is a guard hook; only the owner changes it")
+    return None
+
+
 async def run_change(
     request: web.Request,
     actor: str,
@@ -426,6 +437,8 @@ async def run_change(
     op = _ops()[op_name]
     rc.journal_key()  # no signing key, no change: a change that cannot be journaled is refused
     refusal = _refusal(op_name, body, match_info, actor)
+    if refusal is None and actor != "owner" and op_name in ("hooks.update", "hooks.delete", "hooks.toggle"):
+        refusal = _guard_hook_refusal(await _snapshot("hooks", request), match_info.get("hook_id", ""))
     if refusal is not None:
         return refusal, {}
     if op_name == "lessons.remove" and actor != "owner":
@@ -708,6 +721,13 @@ async def api_rsi_enroll(request: web.Request) -> web.Response:
             ttl = (body or {}).get("ttl_secs", rc.DEFAULT_TTL_SECS)
             if not isinstance(ttl, int) or isinstance(ttl, bool):
                 return _deny("rsi_ttl_invalid", status=400)
+            if actor != "owner":
+                if key == actor or rc.is_enrolled(key):
+                    return _deny("rsi_no_renew", detail="an RSI session may not renew or extend an enrollment")
+                left = int(rc.enrolled_sessions().get(str(actor), {}).get("expires_at", 0) - rc._now())
+                if left < 60:
+                    return _deny("rsi_no_renew", detail="the enrolling session has under a minute left")
+                ttl = min(ttl, left)
             row = await asyncio.to_thread(rc.enroll, key, by=str(actor), ttl_secs=ttl)
     except ValueError as exc:
         return _deny("rsi_enroll_refused", status=409, detail=str(exc))

@@ -733,3 +733,24 @@ def test_every_spelling_of_a_protected_server_is_refused(monkeypatch, name):
 def test_an_ordinary_server_name_is_not_protected(monkeypatch):
     monkeypatch.setattr(h, "_protected_servers", lambda: {"kirocrew-core", "slack-mcp"})
     assert h._refusal("mcp.add", {"servers": {"rsi-probe-a": {"command": "true"}}}, {}, RSI) is None
+
+
+def test_an_rsi_session_cannot_renew_or_extend(home, monkeypatch):
+    rc.enroll(RSI, by="owner", ttl_secs=3600)
+
+    def call(body):
+        app, _ = _app(monkeypatch, (RSI, "attested"))
+        return asyncio.run(_call(app, "POST", "/api/rsi/enroll", body))[0]
+
+    assert call({"session_key": RSI, "ttl_secs": 30 * 86400}) == 403
+    assert call({"session_key": "dashboard:next", "ttl_secs": 30 * 86400}) == 200
+    assert rc.enrolled_sessions()["dashboard:next"]["expires_at"] <= rc.enrolled_sessions()[RSI]["expires_at"]
+    assert call({"session_key": "dashboard:next"}) == 403
+
+
+def test_guard_hooks_are_refused_to_rsi():
+    hooks = {"a": {"name": "self-run-guard shell"}, "b": {"name": "Stop-Guard cron_remove"}, "c": {"name": "rsi test hook"}}
+    assert h._guard_hook_refusal(hooks, "a").status == 403
+    assert h._guard_hook_refusal(hooks, "b").status == 403
+    assert h._guard_hook_refusal(hooks, "c") is None
+    assert h._guard_hook_refusal(hooks, "missing") is None
