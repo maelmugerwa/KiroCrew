@@ -353,6 +353,37 @@ def test_snapshot_contains_state_and_is_capped():
     assert len(sl.render_snapshot(key)) <= sl._SNAPSHOT_MAX_CHARS
 
 
+def test_snapshot_marks_a_ledger_three_hours_old_stale(monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime, timedelta, timezone
+
+    key = "-".join(["chat", "12", "444"])
+    _unit(slot=key)
+    _record(key, goal="ship it", next_step="fix the test")
+    fresh = sl.render_snapshot(key)
+    assert "STALE" not in fresh
+
+    real = sl.read_state
+
+    def aged(slot_key: str) -> dict[str, Any]:
+        state = real(slot_key)
+        then = datetime.now(timezone.utc) - timedelta(hours=4)
+        state["last_progress_at"] = then.isoformat(timespec="seconds")
+        state["artifacts"] = {f"a{i}": "z" * 300 for i in range(10)}
+        return state
+
+    monkeypatch.setattr(sl, "read_state", aged)
+    snap = sl.render_snapshot(key)
+    assert snap.splitlines()[1].startswith("STALE: this ledger was last written 4 h ago.")
+    assert len(snap) <= sl._SNAPSHOT_MAX_CHARS
+
+
+def test_hours_since_ignores_absent_bad_and_naive_stamps():
+    assert sl._hours_since("") is None
+    assert sl._hours_since(None) is None
+    assert sl._hours_since("not a time") is None
+    assert sl._hours_since("2026-12-29T10:00:00") is None
+
+
 # ── nudge composer integration ────────────────────────────────────────────
 
 

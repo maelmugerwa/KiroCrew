@@ -1213,6 +1213,22 @@ def _remove_store_shell(dir_path: Path, *, lock_gone: bool) -> None:
 _SNAPSHOT_MAX_CHARS = 1600
 _SNAPSHOT_FIELD_MAX = 300
 _SNAPSHOT_TRIED_TAIL = 3
+_SNAPSHOT_STALE_HOURS = 3.0
+
+
+def _hours_since(stamp: str | None) -> float | None:
+    """Hours from an aware ISO stamp to now, or ``None`` when it is absent or unreadable."""
+    if not stamp:
+        return None
+    from datetime import datetime, timezone
+
+    try:
+        then = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    if then.tzinfo is None:
+        return None
+    return (datetime.now(timezone.utc) - then).total_seconds() / 3600
 
 
 def render_snapshot(slot_key: str) -> str:
@@ -1248,6 +1264,14 @@ def render_snapshot(slot_key: str) -> str:
         lines.append(f"tried: {_field(item['approach'])}{why}")
     for k, v in state["artifacts"].items():
         lines.append(f"artifact {k}: {_field(v)}")
+    age_h = _hours_since(state.get("last_progress_at"))
+    if age_h is not None and age_h >= _SNAPSHOT_STALE_HOURS:
+        # Line 2, so the character cap below cannot cut it.
+        lines.insert(
+            1,
+            f"STALE: this ledger was last written {age_h:.0f} h ago. Rewrite goal and next with "
+            "session_ledger_record before you act on it.",
+        )
     block = "\n".join(lines)
     if len(block) > _SNAPSHOT_MAX_CHARS:
         block = block[: _SNAPSHOT_MAX_CHARS - 1] + "…"
