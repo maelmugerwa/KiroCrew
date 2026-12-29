@@ -812,3 +812,15 @@ def test_a_cron_run_can_never_enroll_renew_or_remove(home, monkeypatch):
     assert call("DELETE", {"session_key": RSI}) == 403
     assert call("DELETE", {"cron_job": "f0a35d16"}) == 403
     assert rc.expiry_of(CRON_RUN) == exp and rc.is_enrolled(RSI) and not rc.is_enrolled("dashboard:next")
+
+
+def test_whoami_sees_a_cron_run_as_enrolled_only_while_its_job_is(home, monkeypatch):
+    def who():
+        app, _ = _app(monkeypatch, (CRON_RUN, "attested"))
+        return asyncio.run(_call(app, "GET", "/api/rsi/whoami", None))
+
+    status, body, _ = who()
+    assert status == 200 and body["enrolled"] is False
+    rc.enroll_cron_job("f0a35d16", by="owner", expires_at=rc._now() + 3600)
+    status, body, _ = who()
+    assert status == 200 and body["session_key"] == CRON_RUN and body["enrolled"] is True
