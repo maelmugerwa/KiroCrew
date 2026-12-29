@@ -416,7 +416,7 @@ def _row_tokens(text: str) -> frozenset[str]:
 
 
 def order_by_request_relevance(
-    entries: list[tuple[object, str]], query_text: str
+    entries: list[tuple[object, str]], query_text: str, *, per_word: bool = False
 ) -> list[tuple[object, str]]:
     """Stable-sort one lesson tier by lexical overlap with *query_text*, best first.
 
@@ -450,6 +450,15 @@ def order_by_request_relevance(
         return entries
     # ``sorted`` is stable, so equal-scoring rows keep the caller's newest-first
     # order and a zero-overlap store renders byte-identically to an unordered one.
+    if per_word:
+        # A raw count favours long rows; under a char cap that lets a few long rows
+        # fill the block. Score shared words per row word, ties by raw count.
+        def per_word_key(entry: tuple[object, str]) -> tuple[float, int]:
+            row = _row_tokens(entry[1])
+            hit = len(wanted & row)
+            return (-hit / max(1, len(row)), -hit)
+
+        return sorted(entries, key=per_word_key)
     return sorted(entries, key=lambda e: -len(wanted & _row_tokens(e[1])))
 
 

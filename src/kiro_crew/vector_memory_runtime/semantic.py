@@ -1103,7 +1103,9 @@ def get_preferences_context(store: VectorMemoryStore, query_text: str = "", cap:
     total = len(lines)
     ranked = [
         text
-        for _, text in order_by_request_relevance([(i, t) for i, t in enumerate(lines)], query_text)
+        for _, text in order_by_request_relevance(
+            [(i, t) for i, t in enumerate(lines)], query_text, per_word=True
+        )
     ]
     notice_widest = _PREFS_OMISSION_NOTICE.format(count=total, total=total, limit=cap)
     room = cap - len(header) - len(footer) - len(notice_widest) - 1
