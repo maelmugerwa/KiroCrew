@@ -716,7 +716,7 @@ def token_auth_middleware(
                     # that session, whatever it declares: so reading the secret
                     # file gives a chat shell no more than its own session has.
                     if not _ipc_granted:
-                        from kiro_crew.dashboard.token_auth_session_tree import bind_to_session_tree
+                        from kiro_crew.dashboard.session_tree_binding import bind_to_session_tree
 
                         request, _tree_refusal = await bind_to_session_tree(request)
                         if _tree_refusal is not None:

@@ -162,7 +162,7 @@ async def _sub_request(
     elif actor == "host":
         # The owner's terminal: the person, on global memory, as an internal call
         # that names no session is today.
-        from kiro_crew.dashboard.handlers._shared_member_scope import _MEMBER_SCOPE_KEY, MemberScope
+        from kiro_crew.dashboard.handlers._shared import _MEMBER_SCOPE_KEY, MemberScope
 
         sub[_MEMBER_SCOPE_KEY] = MemberScope(None, True, None)
     if op.owner_op:
@@ -296,7 +296,7 @@ def _refusal(op: str, body: dict[str, Any] | None, mi: dict[str, str], actor: st
 async def _read_body(request: web.Request) -> tuple[dict[str, Any] | None, web.Response | None]:
     if not request.can_read_body:
         return None, None
-    from kiro_crew.dashboard.handlers._shared_request_body import read_bounded_json
+    from kiro_crew.dashboard.handlers._shared import read_bounded_json
 
     return await read_bounded_json(request)
 
@@ -339,9 +339,13 @@ async def run_change(
         "body": body,
         "status": resp.status,
     }
+    entry["response"] = await _response_json(resp)
+    # Some handlers answer 200 with ``ok: false`` when nothing changed.
+    if 200 <= resp.status < 300 and isinstance(entry["response"], dict) and entry["response"].get("ok") is False:
+        entry["status"] = 409
     if undoes:
         entry["undoes"] = undoes
-    if 200 <= resp.status < 300:
+    if 200 <= entry["status"] < 300:
         if op.surface == "hooks":
             entry["created_hooks"] = sorted(set(after) - set(before))
             entry["removed_hooks"] = sorted(set(before) - set(after))
@@ -355,9 +359,8 @@ async def run_change(
             entry["before"] = {k: before[k] for k in entry["removed_servers"] + changed}
             entry["after"] = {k: after[k] for k in entry["created_servers"] + changed}
         entry["inverse"] = _inverse(op_name, body, match_info, before, after)
-    entry["response"] = await _response_json(resp)
     rc.append_journal(entry)
-    _sel(caller=actor, operation=f"rsi_control.{op_name}", outcome="granted" if 200 <= resp.status < 300 else "error", resources=f"journal={entry['id']}")
+    _sel(caller=actor, operation=f"rsi_control.{op_name}", outcome="granted" if 200 <= entry["status"] < 300 else "error", resources=f"journal={entry['id']}")
     resp.headers["X-RSI-Journal-Id"] = entry["id"]
     return resp, entry
 
@@ -425,6 +428,7 @@ async def api_rsi_undo(request: web.Request) -> web.Response:
     for row in targets:
         steps = row.get("inverse") or []
         results = []
+        proposals = []
         recreated: dict[str, str] = {}
         for step in steps:
             step = _translate(step, _id_map())
@@ -433,12 +437,17 @@ async def api_rsi_undo(request: web.Request) -> web.Response:
             )
             if step.get("recreates") and entry.get("created_hooks"):
                 recreated[step["recreates"]] = entry["created_hooks"][0]
-            results.append(resp.status)
+            results.append(entry.get("status", resp.status))
+            answer = entry.get("response")
+            if isinstance(answer, dict) and answer.get("proposal_id") is not None:
+                # The lesson store would not restore a deleted lesson on an agent's
+                # word: it filed a review proposal the owner accepts instead.
+                proposals.append(answer["proposal_id"])
         if recreated:
             rc.append_journal({"id": rc.new_entry_id(), "at": rc.at_iso(), "actor": actor, "op": "undo.idmap", "undoes": row["id"], "recreated": recreated, "status": 200})
         if not steps:
             rc.append_journal({"id": rc.new_entry_id(), "at": rc.at_iso(), "actor": actor, "op": "undo.noop", "undoes": row["id"], "status": 200})
-        done.append({"id": row["id"], "op": row.get("op"), "statuses": results})
+        done.append({"id": row["id"], "op": row.get("op"), "statuses": results, "review_proposals": proposals})
     return web.json_response({"ok": all(all(s // 100 == 2 for s in d["statuses"]) for d in done), "undone": done})
 
 

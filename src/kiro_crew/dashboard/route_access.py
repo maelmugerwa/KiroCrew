@@ -59,6 +59,21 @@ class RouteAccess:
 # Who may call a route is decided by its handler; the comment beside an entry only
 # records it.
 ROUTES: Final[dict[tuple[str, str], RouteAccess]] = {
+    # RSI control (handlers/rsi_control.py): the owner or an enrolled RSI session.
+    ("POST", "/api/rsi/hooks"): RouteAccess("rsi.hooks.create", UNSTABLE),
+    ("PUT", "/api/rsi/hooks/{hook_id}"): RouteAccess("rsi.hooks.update", UNSTABLE),
+    ("DELETE", "/api/rsi/hooks/{hook_id}"): RouteAccess("rsi.hooks.delete", UNSTABLE),
+    ("POST", "/api/rsi/hooks/{hook_id}/toggle"): RouteAccess("rsi.hooks.toggle", UNSTABLE),
+    ("POST", "/api/rsi/mcp/custom"): RouteAccess("rsi.mcp.add", UNSTABLE),
+    ("PUT", "/api/rsi/mcp/custom/{name}"): RouteAccess("rsi.mcp.update", UNSTABLE),
+    ("POST", "/api/rsi/mcp/remove"): RouteAccess("rsi.mcp.remove", UNSTABLE),
+    ("POST", "/api/rsi/lessons"): RouteAccess("rsi.lessons.add", UNSTABLE),
+    ("DELETE", "/api/rsi/lessons"): RouteAccess("rsi.lessons.remove", UNSTABLE),
+    ("POST", "/api/rsi/undo"): RouteAccess("rsi.undo", UNSTABLE),
+    ("GET", "/api/rsi/journal"): RouteAccess("rsi.journal.read", UNSTABLE),
+    ("POST", "/api/rsi/enroll"): RouteAccess("rsi.enroll.add", UNSTABLE),
+    ("DELETE", "/api/rsi/enroll"): RouteAccess("rsi.enroll.remove", UNSTABLE),
+    ("GET", "/api/rsi/whoami"): RouteAccess("rsi.whoami", UNSTABLE),
     ("GET", "/api/automations"): RouteAccess("automations.read", UNSTABLE),
     # Owner dashboard only (handlers/strands_provider_check.py): one tool-call
     # request to a saved Strands provider entry's base URL, with the owner's key.
