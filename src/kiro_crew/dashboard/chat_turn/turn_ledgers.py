@@ -26,6 +26,7 @@ from kiro_crew.dashboard.chat_utils_injected_rows import (
 )
 from kiro_crew.dashboard.deny_override import OUTSIDE_TEXT_META_KEY, turn_follows_chat_mode
 from kiro_crew.dashboard.recovery_replays import replays_of
+from kiro_crew.dashboard.state_parts.injected_turns import HOOK_CONTINUATION_RECOVERY_PREFIX
 from kiro_crew.dashboard.session_directive_apply import QUIET_END_REFUSED_USER_TURN
 from kiro_crew.dashboard.slot_queue_repository import (
     PROMPT_HOOKS_RAN_META,
@@ -171,7 +172,9 @@ def _queue_recovery(
     admitted; a row found by scanning the transcript may have been restored
     from disk, and a write target is never taken from there.
     """
-    if turn._agent_started:
+    # A Stop hook's block is a new instruction the hook wrote, not a replay of the
+    # prompt, so it still runs after a turn the agent started.
+    if turn._agent_started and not content.startswith(HOOK_CONTINUATION_RECOVERY_PREFIX):
         # Every recovery replays or continues the prompt a turn answered, and a
         # turn the agent started answered none: queueing one would send the
         # agent a prompt no one wrote. Returns no queue id. The arms that
