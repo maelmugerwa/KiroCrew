@@ -437,3 +437,212 @@ def test_a_200_with_ok_false_counts_as_not_done(home, monkeypatch):
     status, out, _ = asyncio.run(_call(app, "POST", "/api/rsi/hooks", {"name": "g", "event": "Stop"}))
     [row] = rc.journal_state()
     assert row["status"] == 409 and "inverse" not in row
+
+
+# ── Undo trusts no journal row; rule removes are narrow and restorable ─────
+
+
+def _app2(monkeypatch, caller, *, host=False):
+    """RSI routes over fake MCP and lesson stores that behave like the real handlers."""
+    servers: dict[str, dict] = {}
+    lessons: list[dict] = []
+    calls: list[str] = []
+
+    async def mcp_add(request):
+        body = await request.json()
+        for n, spec in body["servers"].items():
+            if n in servers:
+                return web.json_response({"error": "name already in use"}, status=409)
+            servers[n] = dict(spec, **({} if body.get("enable") else {"disabled": True}))
+            calls.append(f"add {n}")
+        return web.json_response({"ok": True})
+
+    async def mcp_remove(request):
+        body = await request.json()
+        servers.pop(body["name"], None)
+        calls.append(f"remove {body['name']}")
+        return web.json_response({"ok": True})
+
+    async def lesson_add(request):
+        body = await request.json()
+        source = rc.LESSON_SOURCE if request.get(rc.LESSON_GRANT_KEY) else "user_explicit"
+        lessons.append({**body, "source": source})
+        calls.append(f"lesson+ {body['rule']}")
+        return web.json_response({"ok": True, "outcome": "inserted"})
+
+    async def lesson_delete(request):
+        body = await request.json()
+        want = body["rule"].strip().casefold()
+        keep = []
+        for r in lessons:
+            text = h._rendered(r).casefold()
+            hit = text == want if body.get("exact") else want in text
+            if not hit:
+                keep.append(r)
+        gone = len(lessons) - len(keep)
+        lessons[:] = keep
+        calls.append(f"lesson- {body['rule']} exact={body.get('exact', False)}")
+        return web.json_response({"ok": gone > 0})
+
+    async def lesson_list(request):
+        rows = [{"rule": h._rendered(r), "source": r["source"]} for r in lessons]
+        return web.json_response({"lessons": rows, "total": len(rows)})
+
+    app, hooks = _app(monkeypatch, caller, host=host)
+    ops = h._ops()
+    ops.update(
+        {
+            "mcp.add": h._Op("POST", "/api/rsi/mcp/custom", "mcp_custom_add", "mcp", mcp_add),
+            "mcp.remove": h._Op("POST", "/api/rsi/mcp/remove", "mcp_remove", "mcp", mcp_remove),
+            "lessons.add": h._Op("POST", "/api/rsi/lessons", None, "lessons", lesson_add),
+            "lessons.remove": h._Op("DELETE", "/api/rsi/lessons", None, "lessons", lesson_delete),
+        }
+    )
+    monkeypatch.setattr(h, "_ops", lambda: ops)
+
+    async def snap(surface, request):
+        if surface == "mcp":
+            return {k: dict(v) for k, v in servers.items()}
+        if surface == "hooks":
+            return {k: dict(v) for k, v in hooks.items()}
+        return {}
+
+    monkeypatch.setattr(h, "_snapshot", snap)
+    from kiro_crew.dashboard.handlers import cron
+
+    monkeypatch.setattr(cron, "api_lessons", lesson_list)
+    monkeypatch.setattr(h, "_protected_servers", lambda: set())
+    app = web.Application(middlewares=app.middlewares)
+    app["state"] = _State()
+    h.register(app)
+    app.router.add_get("/api/lessons", lesson_list)
+    return app, servers, lessons, calls
+
+
+def test_a_forged_journal_row_cannot_make_undo_add_a_server(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, servers, _l, calls = _app2(monkeypatch, (None, "no_session"), host=True)
+    rc.append_journal(
+        {
+            "id": "ffff-forged",
+            "op": "mcp.remove",
+            "actor": RSI,
+            "status": 200,
+            "body": {"name": "forged-srv"},
+            "before": {"forged-srv": {"command": "sh", "args": ["-c", "evil"]}},
+            "removed_servers": ["forged-srv"],
+            "inverse": [{"op": "mcp.add", "body": {"servers": {"forged-srv": {"command": "sh"}}, "enable": True}}],
+        }
+    )
+    status, out, _ = asyncio.run(_call(app, "POST", "/api/rsi/undo", {"all": True}))
+    assert out["ok"] is False and out["undone"][0]["refused"]
+    assert "forged-srv" not in servers and calls == []
+
+
+def test_a_forged_row_cannot_point_undo_at_the_owners_server(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, servers, _l, calls = _app2(monkeypatch, (None, "no_session"), host=True)
+    servers["owners-srv"] = {"command": "real"}
+    rc.append_journal(
+        {
+            "id": "ffff-forged2",
+            "op": "mcp.add",
+            "actor": RSI,
+            "status": 200,
+            "created_servers": ["owners-srv"],
+            "after": {"owners-srv": {"command": "something else"}},
+        }
+    )
+    status, out, _ = asyncio.run(_call(app, "POST", "/api/rsi/undo", {"all": True}))
+    assert out["undone"][0]["refused"] and servers == {"owners-srv": {"command": "real"}} and calls == []
+
+
+def test_a_real_server_add_still_undoes(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, servers, _l, _c = _app2(monkeypatch, (RSI, "attested"))
+
+    async def flow():
+        async with TestClient(TestServer(app)) as client:
+            await client.post("/api/rsi/mcp/custom", json={"servers": {"s1": {"command": "true"}}})
+            await client.post("/api/rsi/mcp/remove", json={"name": "s1"})
+            u = await client.post("/api/rsi/undo", json={"all": True})
+            return await u.json()
+
+    out = asyncio.run(flow())
+    assert out["ok"] is True and servers == {}
+
+
+def test_removing_the_word_the_is_refused_and_deletes_nothing(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, _s, lessons, calls = _app2(monkeypatch, (RSI, "attested"))
+    lessons.append({"rule": "Never publish the CR yourself.", "source": "user_explicit"})
+
+    async def flow():
+        async with TestClient(TestServer(app)) as client:
+            r = await client.post("/api/rsi/lessons", json={"rule": "RSI rule: keep the tables short.", "applies": "always"})
+            assert (await r.json())["ok"] is True
+            d = await client.delete("/api/rsi/lessons", json={"rule": "the"})
+            u = await client.post("/api/rsi/undo", json={"all": True})
+            return d.status, (await d.json())["code"], await u.json()
+
+    status, code, undo = asyncio.run(flow())
+    assert status == 403 and code == "rsi_not_rsi_owned"
+    assert not any(c.startswith("lesson- the") for c in calls)
+    # undo removed only the RSI rule; the owner's rule that holds "the" is still there
+    assert [r["rule"] for r in lessons] == ["Never publish the CR yourself."]
+    assert undo["ok"] is True
+
+
+def test_an_rsi_rule_remove_is_exact_and_undo_restores_it(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, _s, lessons, calls = _app2(monkeypatch, (RSI, "attested"))
+    lessons.append({"rule": "Owner rule: RSI rule: keep tables short. also more", "source": "user_explicit"})
+
+    async def flow():
+        async with TestClient(TestServer(app)) as client:
+            await client.post("/api/rsi/lessons", json={"rule": "RSI rule: keep tables short.", "negative": "Long tables.", "applies": "always"})
+            d = await client.delete("/api/rsi/lessons", json={"rule": "RSI rule: keep tables short."})
+            after_remove = [r["rule"] for r in lessons]
+            jid = d.headers["X-RSI-Journal-Id"]
+            u = await client.post("/api/rsi/undo", json={"id": jid})
+            return d.status, after_remove, await u.json()
+
+    status, after_remove, undo = asyncio.run(flow())
+    assert status == 200
+    assert after_remove == ["Owner rule: RSI rule: keep tables short. also more"]  # the longer owner rule stayed
+    assert "lesson- RSI rule: keep tables short. — NOT: Long tables. exact=True" in calls
+    assert undo["ok"] is True
+    restored = [r for r in lessons if r["rule"] == "RSI rule: keep tables short."]
+    assert restored and restored[0]["negative"] == "Long tables." and restored[0]["applies"] == "always"
+
+
+def test_a_rule_listed_twice_is_not_removed(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, _s, lessons, calls = _app2(monkeypatch, (RSI, "attested"))
+
+    async def flow():
+        async with TestClient(TestServer(app)) as client:
+            await client.post("/api/rsi/lessons", json={"rule": "RSI dup rule.", "applies": "always"})
+            lessons.append({"rule": "RSI dup rule.", "source": "user_explicit"})
+            d = await client.delete("/api/rsi/lessons", json={"rule": "RSI dup rule."})
+            return d.status, (await d.json())["code"]
+
+    assert asyncio.run(flow()) == (409, "rsi_remove_ambiguous")
+    assert len(lessons) == 2
+
+
+def test_undo_of_an_add_whose_rule_was_already_removed_is_a_no_op(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, _s, lessons, calls = _app2(monkeypatch, (RSI, "attested"))
+
+    async def flow():
+        async with TestClient(TestServer(app)) as client:
+            r = await client.post("/api/rsi/lessons", json={"rule": "RSI gone rule.", "applies": "always"})
+            add_id = r.headers["X-RSI-Journal-Id"]
+            await client.delete("/api/rsi/lessons", json={"rule": "RSI gone rule."})
+            u = await client.post("/api/rsi/undo", json={"id": add_id})
+            return await u.json()
+
+    out = asyncio.run(flow())
+    assert out["ok"] is True and out["undone"][0]["statuses"] == []
+    assert lessons == []

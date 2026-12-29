@@ -130,7 +130,13 @@ def _fill(template: str, match_info: dict[str, str]) -> str:
 
 
 async def _sub_request(
-    request: web.Request, op: _Op, body: dict[str, Any] | None, match_info: dict[str, str], actor: str
+    request: web.Request,
+    op: _Op,
+    body: dict[str, Any] | None,
+    match_info: dict[str, str],
+    actor: str,
+    *,
+    query: str = "",
 ) -> web.Request:
     """A copy of *request* for *op*, carrying *body*, routed like the real path.
 
@@ -146,7 +152,8 @@ async def _sub_request(
     else:
         # The owner, in the dashboard or at the terminal: the person's own UI key.
         headers["X-Session-Key"] = request.headers.get("X-Session-Key") or "dashboard:ui"
-    sub = request.clone(method=op.method, rel_url=_fill(op.path, match_info), headers=headers)
+    rel = _fill(op.path, match_info) + (f"?{query}" if query else "")
+    sub = request.clone(method=op.method, rel_url=rel, headers=headers)
     reader = streams.StreamReader(request.protocol, 2**16, loop=asyncio.get_running_loop())
     if data:
         reader.feed_data(data)
@@ -234,7 +241,7 @@ def _inverse(op: str, body: dict[str, Any] | None, mi: dict[str, str], before: d
         sel = {k: body[k] for k in ("scope", "workspace") if k in body}
         return [{"op": "lessons.remove", "body": {"rule": body.get("rule", ""), **sel}}]
     if op == "lessons.remove":
-        return [{"op": "lessons.add", "body": {k: v for k, v in body.items() if k in ("rule", "applies", "category", "negative", "repo_scope", "scope", "workspace")}}]
+        return [{"op": "lessons.add", "body": dict(b)} for b in body.get("removed_lessons") or []]
     return []
 
 
@@ -253,6 +260,39 @@ def _rsi_owned() -> tuple[set[str], set[str]]:
         servers |= set(row.get("created_servers") or ())
         servers -= set(row.get("removed_servers") or ())
     return hooks, servers
+
+
+_LESSON_FIELDS = ("rule", "negative", "category", "applies", "repo_scope")
+
+
+def _norm(rule: object) -> str:
+    return rule.strip().casefold() if isinstance(rule, str) else ""
+
+
+def _rsi_lessons(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Live RSI-made lessons by rule: the body each was saved with."""
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.get("status", 0) // 100 != 2 or not isinstance(row.get("body"), dict):
+            continue
+        if row.get("op") == "lessons.add":
+            out[_norm(row["body"].get("rule"))] = {k: row["body"][k] for k in _LESSON_FIELDS if k in row["body"]}
+        elif row.get("op") == "lessons.remove":
+            for b in row["body"].get("removed_lessons") or []:
+                out.pop(_norm(b.get("rule")), None)
+    out.pop("", None)
+    return out
+
+
+def _rendered(lesson: dict[str, Any]) -> str:
+    """The text the lesson store matches an exact delete against."""
+    from kiro_crew.vector_memory_runtime.lessons import _LESSON_NEGATIVE_SEP
+
+    rule = str(lesson.get("rule", "")).strip()
+    negative = lesson.get("negative")
+    if isinstance(negative, str) and negative.strip():
+        return f"{rule}{_LESSON_NEGATIVE_SEP}{negative.strip()}"
+    return rule
 
 
 def _protected_servers() -> set[str]:
@@ -287,7 +327,51 @@ def _refusal(op: str, body: dict[str, Any] | None, mi: dict[str, str], actor: st
         rule = body.get("rule")
         if not isinstance(rule, str) or not rule.strip():
             return _deny("rsi_rule_required", status=400)
+    if op == "lessons.remove" and _norm(body.get("rule")) not in _rsi_lessons(rc.read_journal()):
+        return _deny("rsi_not_rsi_owned", detail="RSI may remove only a whole rule an RSI change saved")
     return None
+
+
+async def _live_lessons(request: web.Request, actor: str) -> list[dict[str, Any]] | None:
+    """Every lesson row the caller's store lists, or ``None`` when the list fails."""
+    from kiro_crew.dashboard.handlers import cron as c
+
+    op = _Op("GET", "/api/lessons", None, "lessons", c.api_lessons)
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        sub = await _sub_request(request, op, None, {}, actor, query=f"limit=200&offset={offset}")
+        page = await _response_json(await op.handler(sub))
+        if not isinstance(page, dict) or not isinstance(page.get("lessons"), list):
+            return None
+        rows.extend(r for r in page["lessons"] if isinstance(r, dict))
+        offset += len(page["lessons"])
+        if not page["lessons"] or offset >= int(page.get("total") or 0):
+            return rows
+
+
+async def _lesson_remove_body(request: web.Request, actor: str, body: dict[str, Any]) -> tuple[dict[str, Any] | None, web.Response | None]:
+    """The exact-delete body for one RSI-made rule, with its snapshot; or a refusal.
+
+    The store deletes every row whose text holds the selector, so the remove is
+    narrowed to the whole rendered text of one rule RSI saved, and refused when the
+    store lists that rule more than once or under a source RSI did not write.
+    """
+    saved = _rsi_lessons(rc.read_journal()).get(_norm(body.get("rule")))
+    if saved is None:
+        return None, _deny("rsi_not_rsi_owned", detail="RSI may remove only a whole rule an RSI change saved")
+    rows = await _live_lessons(request, actor)
+    if rows is None:
+        return None, _deny("rsi_lessons_unreadable", status=503)
+    # The list shows a row by its rendered text, NOT line included.
+    hits = [r for r in rows if _norm(r.get("rule")) in (_norm(saved["rule"]), _norm(_rendered(saved)))]
+    if not hits:
+        return None, _deny("rsi_lesson_not_found", status=404)
+    if len(hits) > 1:
+        return None, _deny("rsi_remove_ambiguous", status=409, detail="the rule matches more than one row")
+    if hits[0].get("source") != rc.LESSON_SOURCE:
+        return None, _deny("rsi_not_rsi_owned", detail="the row was not saved by RSI")
+    return {"rule": _rendered(saved), "exact": True, "removed_lessons": [saved]}, None
 
 
 # ── Running one change ─────────────────────────────────────────────────────
@@ -319,15 +403,18 @@ async def run_change(
     match_info: dict[str, str],
     *,
     undoes: str | None = None,
-    skip_protect: bool = False,
 ) -> tuple[web.StreamResponse, dict[str, Any]]:
     op = _ops()[op_name]
-    if not skip_protect:
-        refusal = _refusal(op_name, body, match_info, actor)
+    refusal = _refusal(op_name, body, match_info, actor)
+    if refusal is not None:
+        return refusal, {}
+    if op_name == "lessons.remove" and actor != "owner":
+        body, refusal = await _lesson_remove_body(request, actor, body or {})
         if refusal is not None:
             return refusal, {}
     before = await _snapshot(op.surface, request)
-    sub = await _sub_request(request, op, body, match_info, actor)
+    sent = {k: v for k, v in body.items() if k != "removed_lessons"} if isinstance(body, dict) else body
+    sub = await _sub_request(request, op, sent, match_info, actor)
     resp = await op.handler(sub)
     after = await _snapshot(op.surface, request)
     entry: dict[str, Any] = {
@@ -403,6 +490,117 @@ def _translate(step: dict[str, Any], ids: dict[str, str]) -> dict[str, Any]:
     return {**step, "match_info": mi}
 
 
+_UNDO_KINDS = {
+    "hooks.create": "hooks.delete",
+    "hooks.update": "hooks.update",
+    "hooks.delete": "hooks.create",
+    "hooks.toggle": "hooks.toggle",
+    "mcp.add": "mcp.remove",
+    "mcp.update": "mcp.update",
+    "mcp.remove": "mcp.add",
+    "lessons.add": "lessons.remove",
+    "lessons.remove": "lessons.add",
+}
+
+
+def _core(hook: object) -> dict[str, Any]:
+    return _hook_body(hook) if isinstance(hook, dict) else {}
+
+
+def _last_written(rows: list[dict[str, Any]], key: str, name: str) -> Any:
+    """What the last successful RSI row wrote for *name* (``after``), from *rows*."""
+    last = None
+    for r in rows:
+        if r.get("status", 0) // 100 == 2 and isinstance(r.get("after"), dict) and name in r["after"]:
+            if key == "hooks" and r.get("op", "").startswith("hooks."):
+                last = r["after"][name]
+            elif key == "mcp" and r.get("op", "").startswith("mcp."):
+                last = r["after"][name]
+    return last
+
+
+def _ever_created(rows: list[dict[str, Any]], field: str) -> set[str]:
+    out: set[str] = set()
+    for r in rows:
+        if r.get("status", 0) // 100 == 2:
+            out |= set(r.get(field) or ())
+            out |= set((r.get("recreated") or {}).values()) if field == "created_hooks" else set()
+    return out
+
+
+def _undo_plan(row: dict[str, Any], prior: list[dict[str, Any]], hooks_now: dict, mcp_now: dict) -> tuple[list[dict[str, Any]], str]:
+    """The undo steps for *row*, rebuilt from what RSI provably wrote; never its stored ``inverse``.
+
+    The journal is a file. A row is trusted only as far as it agrees with the rows
+    before it and with the live state: each step must be the one inverse kind the
+    code makes for that change, on an object an earlier RSI row created, holding
+    exactly what RSI last wrote to it.
+    """
+    op = row.get("op")
+    if op not in _UNDO_KINDS:
+        return [], ""
+    mi = row.get("match_info") or {}
+    body = row.get("body") or {}
+    before = row.get("before") or {}
+    hooks_made = _ever_created(prior, "created_hooks")
+    servers_made = _ever_created(prior, "created_servers")
+    if op == "hooks.create":
+        ids = list(row.get("created_hooks") or [])
+        for i in ids:
+            if i not in hooks_now or _core(hooks_now[i]) != _core((row.get("after") or {}).get(i)):
+                return [], f"hook {i} is not what this change wrote"
+        return [{"op": "hooks.delete", "match_info": {"hook_id": i}} for i in ids], ""
+    if op in ("hooks.update", "hooks.toggle", "hooks.delete"):
+        hid = mi.get("hook_id", "")
+        if hid not in hooks_made:
+            return [], f"hook {hid} was not made by RSI"
+        if op == "hooks.toggle":
+            return [{"op": "hooks.toggle", "match_info": {"hook_id": hid}}], ""
+        old = _last_written(prior, "hooks", hid)
+        if old is None or _core(old) != _core(before.get(hid)):
+            return [], f"hook {hid} before-state is not what RSI last wrote"
+        if op == "hooks.update":
+            return [{"op": "hooks.update", "match_info": {"hook_id": hid}, "body": _core(old)}], ""
+        return [{"op": "hooks.create", "body": _core(old), "recreates": hid}], ""
+    if op == "mcp.add":
+        names = list(row.get("created_servers") or [])
+        for n in names:
+            if mcp_now.get(n) != (row.get("after") or {}).get(n):
+                return [], f"server {n} is not what this change wrote"
+        return [{"op": "mcp.remove", "body": {"name": n}} for n in names], ""
+    if op in ("mcp.update", "mcp.remove"):
+        name = mi.get("name", "") if op == "mcp.update" else body.get("name", "")
+        if name not in servers_made:
+            return [], f"server {name} was not made by RSI"
+        old = _last_written(prior, "mcp", name)
+        if not isinstance(old, dict) or old != before.get(name):
+            return [], f"server {name} before-state is not what RSI last wrote"
+        spec = {k: v for k, v in old.items() if k != "disabled"}
+        if op == "mcp.update":
+            return [{"op": "mcp.update", "match_info": {"name": name}, "body": {"spec": spec}}], ""
+        return [{"op": "mcp.add", "body": {"servers": {name: spec}, "enable": not old.get("disabled")}}], ""
+    if op == "lessons.add":
+        if _norm(body.get("rule")) not in _rsi_lessons(rc.read_journal()):
+            return [], ""  # a later RSI change already removed it
+        return [{"op": "lessons.remove", "body": {"rule": body.get("rule", "")}}], ""
+    # lessons.remove: re-add only rules an earlier RSI row saved, as it saved them.
+    steps = []
+    for b in body.get("removed_lessons") or []:
+        made = next(
+            (
+                r["body"]
+                for r in prior
+                if r.get("op") == "lessons.add" and r.get("status", 0) // 100 == 2
+                and isinstance(r.get("body"), dict) and _norm(r["body"].get("rule")) == _norm(b.get("rule"))
+            ),
+            None,
+        )
+        if made is None or {k: made.get(k) for k in _LESSON_FIELDS} != {k: b.get(k) for k in _LESSON_FIELDS}:
+            return [], "a removed rule is not one RSI saved"
+        steps.append({"op": "lessons.add", "body": {k: b[k] for k in _LESSON_FIELDS if b.get(k) is not None}})
+    return steps, ""
+
+
 async def api_rsi_undo(request: web.Request) -> web.Response:
     """POST /api/rsi/undo ``{"id": "<journal id>"}`` or ``{"all": true}``: revert, newest first."""
     actor, denied = await _authorize(request, undo=True)
@@ -426,14 +624,22 @@ async def api_rsi_undo(request: web.Request) -> web.Response:
         return _deny("rsi_undo_target_required", status=400)
     done = []
     for row in targets:
-        steps = row.get("inverse") or []
+        raw = rc.read_journal()
+        idx = next((i for i, r in enumerate(raw) if r.get("id") == row["id"]), len(raw))
+        hooks_now = await _snapshot("hooks", request)
+        mcp_now = await _snapshot("mcp", request)
+        steps, why = _undo_plan(raw[idx] if idx < len(raw) else row, raw[:idx], hooks_now, mcp_now)
+        if why:
+            _sel(caller=actor, operation="rsi_control.undo", outcome="denied", resources=f"journal={row['id']}", error=why)
+            done.append({"id": row["id"], "op": row.get("op"), "statuses": [403], "refused": why, "review_proposals": []})
+            continue
         results = []
         proposals = []
         recreated: dict[str, str] = {}
         for step in steps:
             step = _translate(step, _id_map())
             resp, entry = await run_change(
-                request, actor, step["op"], step.get("body"), step.get("match_info") or {}, undoes=row["id"], skip_protect=True
+                request, actor, step["op"], step.get("body"), step.get("match_info") or {}, undoes=row["id"]
             )
             if step.get("recreates") and entry.get("created_hooks"):
                 recreated[step["recreates"]] = entry["created_hooks"][0]
