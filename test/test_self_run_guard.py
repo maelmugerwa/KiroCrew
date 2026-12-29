@@ -78,17 +78,13 @@ def _tree(tmp_path):
     guard = root / "9.9.9" / gh.GUARD_TAIL.lstrip("/")
     guard.parent.mkdir(parents=True)
     guard.write_text(GUARD.read_text())
-    py = root / "9.9.9" / gh.PYTHON_TAIL.lstrip("/")
-    py.parent.mkdir(parents=True)
-    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-    py.chmod(0o755)
     pointer = tmp_path / "rsi-control" / "guard_path"
     pointer.parent.mkdir()
     return root, guard, pointer
 
 
-def hook(matcher, payload, tmp_path, root, pointer):
-    cmd = gh.hook_command(matcher, pointer=str(pointer), root=str(root))
+def hook(matcher, payload, tmp_path, root, pointer, python=gh.SYSTEM_PYTHON):
+    cmd = gh.hook_command(matcher, pointer=str(pointer), root=str(root), python=python)
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SELF_RUN_GUARD_LOG": str(tmp_path / "log.jsonl"),
            "SELF_RUN_GUARD_SESSIONS": str(tmp_path)}
     return subprocess.run(["sh", "-c", cmd], input=json.dumps(payload), text=True, capture_output=True, env=env).returncode
@@ -146,3 +142,37 @@ def test_the_hook_file_names_all_guard_hooks():
     assert len(gh.GUARD_MATCHERS) == 17
     assert len(set(gh.guard_hook_names())) == 17
     assert all(n.startswith("self-run-guard ") for n in gh.guard_hook_names())
+
+
+SYS_PY = pytest.mark.skipif(not os.access(gh.SYSTEM_PYTHON, os.X_OK), reason="no system python")
+
+
+@SYS_PY
+def test_the_guard_runs_on_the_system_python_with_no_site():
+    out = subprocess.run([gh.SYSTEM_PYTHON, "-I", "-S", "-c", "import sys; print(sys.version_info[:2])"],
+                         capture_output=True, text=True)
+    assert out.returncode == 0
+    payload = json.dumps({"session_key": CRON, "tool_input": {"command": "git push"}})
+    r = subprocess.run([gh.SYSTEM_PYTHON, "-I", "-S", str(GUARD), "--tool", "shell"], input=payload, text=True,
+                       capture_output=True, env={"SELF_RUN_GUARD_LOG": "/dev/null/x"})
+    assert r.returncode == 2
+    payload = json.dumps({"session_key": OTHER, "tool_input": {"command": "git push"}})
+    assert subprocess.run([gh.SYSTEM_PYTHON, "-I", "-S", str(GUARD), "--tool", "shell"], input=payload,
+                          text=True, capture_output=True).returncode == 0
+
+
+@pytest.mark.parametrize("python", ["/nonexistent/python3", "crash"])
+def test_no_python_or_a_crashing_guard_blocks_only_the_self_run(tmp_path, python):
+    root, guard, pointer = _tree(tmp_path)
+    pointer.write_text(str(guard) + "\n")
+    if python == "crash":
+        guard.write_text("raise SystemExit(1)\n")
+        python = gh.SYSTEM_PYTHON if os.access(gh.SYSTEM_PYTHON, os.X_OK) else sys.executable
+    assert [hook("shell", p, tmp_path, root, pointer, python) for p in (CRON_PUSH, CRON_LS, OTHER_PUSH)] == [2, 2, 0]
+
+
+def test_the_hook_command_uses_only_absolute_tools():
+    cmd = gh.hook_command("shell")
+    assert "/usr/bin/python3\" -I -S" in cmd and "bin/python3.12" not in cmd
+    for tool in ("cat", "head", "readlink"):
+        assert f"/usr/bin/{tool}" in cmd

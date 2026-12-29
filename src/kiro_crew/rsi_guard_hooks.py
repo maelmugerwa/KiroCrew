@@ -11,7 +11,7 @@ from pathlib import Path
 
 RUNTIME_ROOT = str(Path.home().joinpath(".local/state/kirocrew-internal/runtime").resolve())
 GUARD_TAIL = "/lib/python3.12/site-packages/kiro_crew/self_run_guard.py"
-PYTHON_TAIL = "/python3.12/bin/python3.12"
+SYSTEM_PYTHON = "/usr/bin/python3"
 POINTER_NAME = "guard_path"
 NAME_PREFIX = "self-run-guard "
 GUARD_MATCHERS = (
@@ -60,20 +60,22 @@ def write_pointer(root: str = RUNTIME_ROOT) -> str:
     return str(guard)
 
 
-def hook_command(matcher: str, pointer: str | None = None, root: str = RUNTIME_ROOT) -> str:
+def hook_command(matcher: str, pointer: str | None = None, root: str = RUNTIME_ROOT, python: str = SYSTEM_PYTHON) -> str:
     """The hook's shell command.
 
-    It runs the guard named by the pointer only when that path is a regular, non-symlink file under the runtime
-    root, ends in the guard's place in a runtime copy, and is its own real path; it runs it with that runtime's
-    python in isolated mode. Otherwise it refuses self-run calls and allows every other chat.
+    Every file it runs is one a sandboxed chat cannot write: system tools by absolute path, the system python
+    in isolated mode with no site packages (``-I -S``, stdlib only), and the guard named by the pointer. The
+    guard runs only if that path is under the runtime root, ends at the guard's place, is a regular non-symlink
+    file and is its own real path. The guard's exit 2 refuses and 0 allows; anything else (no guard, no python,
+    a crash) refuses self-run calls and allows every other chat.
     """
     pointer = pointer or str(pointer_path())
     return (
-        f'f="{pointer}"; p=$(cat); g=$(head -n 1 "$f" 2>/dev/null); '
+        f'f="{pointer}"; p=$(/usr/bin/cat); g=$(/usr/bin/head -n 1 "$f" 2>/dev/null); '
         f'case "$g" in "{root}"/*"{GUARD_TAIL}") ;; *) g="";; esac; '
-        'if [ -n "$g" ] && [ -f "$g" ] && [ ! -L "$g" ] && [ "$(readlink -f "$g")" = "$g" ]; then '
-        f'py="${{g%{GUARD_TAIL}}}{PYTHON_TAIL}"; '
-        f"printf '%s' \"$p\" | \"$py\" -I \"$g\" --tool '{matcher}'; exit $?; fi; "
+        f'if [ -n "$g" ] && [ -f "$g" ] && [ ! -L "$g" ] && [ "$(/usr/bin/readlink -f "$g")" = "$g" ] && [ -x "{python}" ]; then '
+        f"printf '%s' \"$p\" | \"{python}\" -I -S \"$g\" --tool '{matcher}'; r=$?; "
+        '[ "$r" = 2 ] && exit 2; [ "$r" = 0 ] && exit 0; fi; '
         'case "$p" in *\'_key": "cron:f0a35d16\'*) echo "RSI self-run guard is not reachable" >&2; exit 2;; esac; '
         "exit 0"
     )
