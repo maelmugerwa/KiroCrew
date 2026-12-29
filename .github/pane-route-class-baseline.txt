@@ -700,3 +700,17 @@ PUT /v1/crew/bot-messaging/conversations/{conversation_id}/members/{member}
 PUT /v1/crew/bot-messaging/conversations/{conversation_id}/messages/{message_id}/reactions/{name}
 PUT /v1/crew/owner/bots/{slug}/goals/key-results
 PUT /v1/crew/owner/bots/{slug}/goals/long-term
+DELETE /api/rsi/enroll
+DELETE /api/rsi/hooks/{hook_id}
+DELETE /api/rsi/lessons
+GET /api/rsi/journal
+GET /api/rsi/whoami
+POST /api/rsi/enroll
+POST /api/rsi/hooks
+POST /api/rsi/hooks/{hook_id}/toggle
+POST /api/rsi/lessons
+POST /api/rsi/mcp/custom
+POST /api/rsi/mcp/remove
+POST /api/rsi/undo
+PUT /api/rsi/hooks/{hook_id}
+PUT /api/rsi/mcp/custom/{name}

@@ -14,7 +14,7 @@ ancestry, so this script sends no session key.
     rsi_control.py mcp-update <name> '<spec json>'
     rsi_control.py mcp-remove <name>
     rsi_control.py lesson-add '<rule>' [--negative '<text>']
-    rsi_control.py lesson-remove '<exact rule>'
+    rsi_control.py lesson-remove '<exact rule>' [--negative '<text>']   (its undo adds it back)
     rsi_control.py enroll <session_key> [--ttl-secs N]
     rsi_control.py unenroll <session_key>
     rsi_control.py undo <journal id> | --all
@@ -124,7 +124,11 @@ def main(argv: list[str]) -> int:
             body["negative"] = negative
         status, out = call("POST", "/api/rsi/lessons", body)
     elif cmd == "lesson-remove":
-        status, out = call("DELETE", "/api/rsi/lessons", {"rule": args[0]})
+        negative = _flag(args, "--negative")
+        body = {"rule": args[0], "applies": "always", "category": "knowledge"}
+        if negative:
+            body["negative"] = negative
+        status, out = call("DELETE", "/api/rsi/lessons", body)
     elif cmd == "enroll":
         ttl = _flag(args, "--ttl-secs")
         body = {"session_key": args[0]}

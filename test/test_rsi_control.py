@@ -339,7 +339,7 @@ def test_enrollment_and_journal_sit_on_the_keystone_floor():
 
 
 def _binding(monkeypatch, caller, declared, enrolled=()):
-    from kiro_crew.dashboard import token_auth_session_tree as t
+    from kiro_crew.dashboard import session_tree_binding as t
 
     monkeypatch.setattr(rc, "caller_session", lambda r: caller)
     monkeypatch.setattr(rc, "is_enrolled", lambda k: k in enrolled)
@@ -397,7 +397,7 @@ def test_a_failed_undo_leaves_the_change_open(home):
 
 
 def test_a_call_with_its_own_session_token_skips_the_walk(monkeypatch):
-    from kiro_crew.dashboard import token_auth_session_tree as t
+    from kiro_crew.dashboard import session_tree_binding as t
 
     walks = []
 
@@ -422,3 +422,18 @@ def test_a_call_with_its_own_session_token_skips_the_walk(monkeypatch):
     assert asyncio.run(run("good")) is None and walks == []
     asyncio.run(run("forged"))
     assert walks == [1]  # a token that does not verify gets the kernel walk
+
+
+def test_a_200_with_ok_false_counts_as_not_done(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, store = _app(monkeypatch, (RSI, "attested"))
+
+    async def refused(request):
+        return web.json_response({"ok": False, "outcome": "refused"})
+
+    ops = h._ops()
+    ops["hooks.create"] = h._Op("POST", "/api/rsi/hooks", "hooks.create", "hooks", refused)
+    monkeypatch.setattr(h, "_ops", lambda: ops)
+    status, out, _ = asyncio.run(_call(app, "POST", "/api/rsi/hooks", {"name": "g", "event": "Stop"}))
+    [row] = rc.journal_state()
+    assert row["status"] == 409 and "inverse" not in row
