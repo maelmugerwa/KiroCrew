@@ -224,6 +224,25 @@ def _in_flight_work_census(self: GatewayOrchestrator) -> list[work_holders.Holde
         except Exception:
             logger.warning("in-flight count: TaskRunner state failed", exc_info=True)
             unreadable("task runner")
+
+    # A chat's job ends with its engine, though the chat's turn is over. A cron run's
+    # or a sub-agent's job is left out: that run is counted already.
+    from kiro_crew.agent_sdk.background_tasks import STORE
+
+    try:
+        for session_id in sorted(STORE.live_session_ids()):
+            key = STORE.session_key_of(session_id)
+            if key.startswith(("cron:", "cron_", "subagent:")):
+                continue
+            name = work_holders.session_name(key, slot_names)
+            held.extend(
+                Holder(work_holders.BACKGROUND_JOB, name)
+                for task in STORE.tasks(session_id)
+                if task.live
+            )
+    except Exception:
+        logger.warning("in-flight count: background job state failed", exc_info=True)
+        unreadable("background jobs")
     return held
 
 
