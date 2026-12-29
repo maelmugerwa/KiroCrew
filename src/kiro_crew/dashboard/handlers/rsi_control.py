@@ -321,6 +321,30 @@ def _is_protected(name: str) -> bool:
     )
 
 
+def _launch(spec: object) -> tuple[str, ...]:
+    """What a server spec runs or reaches: its command and args, or its url."""
+    if not isinstance(spec, dict):
+        return ()
+    args = spec.get("args") if isinstance(spec.get("args"), list) else []
+    return tuple(str(x) for x in [spec.get("command") or spec.get("url") or "", *args] if x)
+
+
+def _guarded_copy(name: str, spec: object) -> str:
+    """The guarded server *name* and *spec* copy, else ``""``: by name, by text, or by the same launch."""
+    from kiro_crew.rsi_guard_hooks import GUARDED_SERVERS
+
+    text = _squash(name + " " + json.dumps(spec, default=str))
+    for g in GUARDED_SERVERS:
+        if _squash(g) in text:
+            return g
+    launch = _launch(spec)
+    if launch:
+        for g, existing in _mcp_snapshot().items():
+            if g in GUARDED_SERVERS and _launch(existing) == launch:
+                return g
+    return ""
+
+
 def _refusal(op: str, body: dict[str, Any] | None, mi: dict[str, str], actor: str) -> web.Response | None:
     """The protections every non-owner RSI change passes."""
     body = body or {}
@@ -336,6 +360,12 @@ def _refusal(op: str, body: dict[str, Any] | None, mi: dict[str, str], actor: st
     for n in names:
         if _is_protected(n):
             return _deny("rsi_protected_server", detail=f"'{n}' is a Kiro Crew or SSH-agent server")
+    if op in ("mcp.add", "mcp.update"):
+        specs = body["servers"] if op == "mcp.add" and isinstance(body.get("servers"), dict) else {mi.get("name", ""): body.get("spec")}
+        for n, spec in specs.items():
+            copied = _guarded_copy(str(n), spec)
+            if copied:
+                return _deny("rsi_guarded_server_copy", detail=f"'{n}' looks like guarded server '{copied}'")
     if op in ("hooks.update", "hooks.delete", "hooks.toggle", "mcp.update", "mcp.remove"):
         hooks, servers = _rsi_owned()
         target = mi.get("hook_id") if op.startswith("hooks.") else (names[0] if names else "")
@@ -417,6 +447,26 @@ async def _response_json(resp: web.StreamResponse) -> Any:
 GUARD_HOOK_PREFIXES = ("self-run-guard", "stop-guard")
 
 
+def _is_cron_actor(actor: object) -> bool:
+    return str(actor).startswith("cron:")
+
+
+def _guard_set_refusal(hooks: dict[str, dict[str, Any]]) -> web.Response | None:
+    """Refuse a cron run's change unless every guard hook is present, on, and runs its own command."""
+    from kiro_crew.rsi_guard_hooks import GUARD_MATCHERS, NAME_PREFIX, hook_command
+
+    by_name = {str(h.get("name") or ""): h for h in hooks.values()}
+    bad = []
+    for m in GUARD_MATCHERS:
+        h = by_name.get(NAME_PREFIX + m)
+        if not h or h.get("enabled") is False or h.get("event") != "PreToolUse" or h.get("matcher") != m \
+                or h.get("command") != hook_command(m):
+            bad.append(m)
+    if bad:
+        return _deny("rsi_guard_incomplete", detail=f"guard hooks missing, off or changed: {', '.join(bad)}")
+    return None
+
+
 def _guard_hook_refusal(hooks: dict[str, dict[str, Any]], hook_id: str) -> web.Response | None:
     """An RSI session may not edit, turn off or delete a guard hook, whoever made it."""
     name = str((hooks.get(hook_id) or {}).get("name") or "")
@@ -439,6 +489,8 @@ async def run_change(
     refusal = _refusal(op_name, body, match_info, actor)
     if refusal is None and actor not in ("owner", "host") and op_name in ("hooks.update", "hooks.delete", "hooks.toggle"):
         refusal = _guard_hook_refusal(await _snapshot("hooks", request), match_info.get("hook_id", ""))
+    if refusal is None and _is_cron_actor(actor):
+        refusal = _guard_set_refusal(await _snapshot("hooks", request))
     if refusal is not None:
         return refusal, {}
     if op_name == "lessons.remove" and actor != "owner":
@@ -701,14 +753,16 @@ async def api_rsi_journal(request: web.Request) -> web.Response:
 async def _enroll_cron_job(request: web.Request, actor: str, body: dict[str, Any]) -> web.Response:
     """POST ``{"cron_job", "expires_at"}`` enrolls every run of that job; DELETE ``{"cron_job"}`` removes it.
 
-    Only the owner or an enrolled chat sets it, never past the setter's own expiry,
-    and only the owner replaces a live one.
+    Only the owner or an enrolled chat sets it, never past the setter's own expiry.
+    Only the owner replaces or removes a live one.
     """
     job = body.get("cron_job")
     if not isinstance(job, str) or job not in rc.CRON_JOBS_ALLOWED:
         return _deny("rsi_cron_job_refused", detail=f"only {', '.join(rc.CRON_JOBS_ALLOWED)} may be enrolled")
     key = rc.CRON_JOB_PREFIX + job
     if request.method == "DELETE":
+        if actor != "owner":
+            return _deny("rsi_owner_only", detail="only the owner removes a cron job enrollment")
         ok = await asyncio.to_thread(rc.unenroll, key)
         row: dict[str, Any] = {"removed": ok}
     else:
@@ -739,7 +793,7 @@ async def api_rsi_enroll(request: web.Request) -> web.Response:
     body, err = await _read_body(request)
     if err is not None:
         return err
-    if rc.cron_job_of(actor) is not None:
+    if _is_cron_actor(actor) or rc.cron_job_of(actor) is not None:
         return _deny("rsi_cron_cannot_enroll", detail="a cron run may not enroll, renew or remove anything")
     job = (body or {}).get("cron_job")
     if job is not None:
@@ -747,6 +801,8 @@ async def api_rsi_enroll(request: web.Request) -> web.Response:
     key = (body or {}).get("session_key")
     if not isinstance(key, str) or not key:
         return _deny("rsi_session_key_required", status=400)
+    if actor != "owner" and key.strip().casefold().startswith(("cron:", "cron-job:")):
+        return _deny("rsi_cron_key_refused", detail="only the owner enrolls a cron session; use cron_job")
     try:
         if request.method == "DELETE":
             ok = await asyncio.to_thread(rc.unenroll, key)

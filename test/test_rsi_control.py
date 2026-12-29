@@ -824,3 +824,92 @@ def test_whoami_sees_a_cron_run_as_enrolled_only_while_its_job_is(home, monkeypa
     rc.enroll_cron_job("f0a35d16", by="owner", expires_at=rc._now() + 3600)
     status, body, _ = who()
     assert status == 200 and body["session_key"] == CRON_RUN and body["enrolled"] is True
+
+
+# ── Self-run protections (F1-F6) ───────────────────────────────────────────
+
+
+def _guards():
+    from kiro_crew.rsi_guard_hooks import GUARD_MATCHERS, NAME_PREFIX, hook_command
+
+    return {f"g{i}": {"id": f"g{i}", "name": NAME_PREFIX + m, "event": "PreToolUse", "matcher": m,
+                      "enabled": True, "command": hook_command(m)} for i, m in enumerate(GUARD_MATCHERS)}
+
+
+def _enroll(monkeypatch, who, body, method="POST", owner=False):
+    app, _ = _app(monkeypatch, (who, "attested"), owner=owner)
+    return asyncio.run(_call(app, method, "/api/rsi/enroll", body))[:2]
+
+
+@pytest.mark.parametrize("key", ["cron:91145ed2", "cron:91145ed2:aabbccdd", "cron:f0a35d16:38474a1b",
+                                 " CRON:x", "cron-job:f0a35d16", "Cron-Job:91145ed2"])
+def test_f1_a_chat_cannot_enroll_any_cron_key(home, monkeypatch, key):
+    rc.enroll(RSI, by="owner")
+    status, body = _enroll(monkeypatch, RSI, {"session_key": key})
+    assert status == 403 and not rc.is_enrolled(key.strip())
+
+
+@pytest.mark.parametrize("actor", ["cron:91145ed2", "cron:91145ed2:agent", "cron:91145ed2:aabbccdd"])
+def test_f2_any_cron_actor_is_a_cron_run(home, monkeypatch, actor):
+    rc.enroll(actor, by="owner")
+    for body, method in (({"session_key": "dashboard:new"}, "POST"), ({"session_key": RSI}, "DELETE"),
+                         ({"cron_job": "f0a35d16", "expires_at": rc._now() + 600}, "POST")):
+        assert _enroll(monkeypatch, actor, body, method)[0] == 403
+    assert not rc.is_enrolled("dashboard:new")
+
+
+def test_f3_only_the_owner_removes_a_cron_job(home, monkeypatch):
+    rc.enroll(RSI, by="owner", ttl_secs=7200)
+    exp = rc._now() + 600
+    rc.enroll_cron_job("f0a35d16", by="owner", expires_at=exp)
+    assert _enroll(monkeypatch, RSI, {"cron_job": "f0a35d16"}, "DELETE")[0] == 403
+    assert rc.expiry_of(CRON_RUN) == exp
+    assert _enroll(monkeypatch, "dashboard:owner", {"cron_job": "f0a35d16"}, "DELETE", owner=True)[0] == 200
+    assert not rc.is_enrolled(CRON_RUN)
+
+
+def test_f5_a_cron_run_changes_nothing_unless_every_guard_hook_is_in_place(home, monkeypatch):
+    rc.enroll_cron_job("f0a35d16", by="owner", expires_at=rc._now() + 3600)
+
+    def create(prefill):
+        app, store = _app(monkeypatch, (CRON_RUN, "attested"))
+        store.update(prefill)
+        return asyncio.run(_call(app, "POST", "/api/rsi/hooks", {"name": "x", "event": "Stop"}))[:2]
+
+    status, body = create({})
+    assert status == 403 and body.get("code") == "rsi_guard_incomplete"
+    guards = _guards()
+    assert create(guards)[0] == 200
+    off = {k: dict(v) for k, v in guards.items()}
+    off["g0"]["enabled"] = False
+    assert create(off)[0] == 403
+    edited = {k: dict(v) for k, v in guards.items()}
+    edited["g3"]["command"] = "exit 0"
+    assert create(edited)[0] == 403
+    missing = dict(list(guards.items())[1:])
+    assert create(missing)[0] == 403
+
+
+def test_f5_a_chat_is_not_held_to_the_guard_set(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, _ = _app(monkeypatch, (RSI, "attested"))
+    assert asyncio.run(_call(app, "POST", "/api/rsi/hooks", {"name": "x", "event": "Stop"}))[0] == 200
+
+
+@pytest.mark.parametrize("op,body,mi", [
+    ("mcp.add", {"servers": {"slack-mcp-2": {"command": "x"}}}, {}),
+    ("mcp.add", {"servers": {"chat": {"command": "/opt/slack_mcp/bin/server"}}}, {}),
+    ("mcp.add", {"servers": {"helper": {"command": "uvx", "args": ["aws-outlook-mcp"]}}}, {}),
+    ("mcp.update", {"spec": {"command": "builder-mcp"}}, {"name": "tools"}),
+    ("mcp.add", {"servers": {"same": {"command": "/bin/srv", "args": ["--x"]}}}, {}),
+])
+def test_f6_a_copy_of_a_guarded_server_is_refused(monkeypatch, op, body, mi):
+    monkeypatch.setattr(h, "_mcp_snapshot", lambda: {"slack-mcp": {"command": "/bin/srv", "args": ["--x"]}})
+    monkeypatch.setattr(h, "_rsi_owned", lambda: (set(), {"tools"}))
+    r = h._refusal(op, body, mi, RSI)
+    assert r is not None and r.status == 403
+
+
+def test_f6_an_unrelated_server_is_allowed(monkeypatch):
+    monkeypatch.setattr(h, "_mcp_snapshot", lambda: {"slack-mcp": {"command": "/bin/srv", "args": ["--x"]}})
+    assert h._refusal("mcp.add", {"servers": {"weather": {"command": "/bin/weather"}}}, {}, RSI) is None
