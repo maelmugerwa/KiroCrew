@@ -219,19 +219,32 @@ def new_entry_id() -> str:
     return f"{time.time_ns():x}-{secrets.token_hex(3)}"
 
 
-def append_journal(entry: dict[str, Any]) -> None:
-    path = journal_path()
-    with _LOCK:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            os.write(fd, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+_JOURNAL_KEY_DOMAIN = b"kiro-crew:rsi-control:journal:key:v1\x00"
 
 
-def read_journal() -> list[dict[str, Any]]:
+def journal_key() -> bytes:
+    """The journal's signing key, derived from ``token_signing.key``.
+
+    That file is a hidden leaf in the agent sandbox, so a chat can read the journal
+    but cannot sign a row it writes there.
+    """
+    import hashlib
+    import hmac
+
+    from kiro_crew.dashboard import token_secret
+
+    return hmac.new(token_secret._get_secret(), _JOURNAL_KEY_DOMAIN, hashlib.sha256).digest()
+
+
+def _row_sig(key: bytes, prev: str, row: dict[str, Any]) -> str:
+    import hashlib
+    import hmac
+
+    body = json.dumps({k: v for k, v in row.items() if k != "sig"}, sort_keys=True, separators=(",", ":"))
+    return hmac.new(key, f"{prev}\n{body}".encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+
+
+def _raw_rows() -> list[dict[str, Any]]:
     try:
         text = journal_path().read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -245,6 +258,51 @@ def read_journal() -> list[dict[str, Any]]:
         if isinstance(row, dict):
             rows.append(row)
     return rows
+
+
+def _verified(rows: list[dict[str, Any]], key: bytes) -> list[dict[str, Any]]:
+    """The rows whose signature chains to the last good row before them.
+
+    A row the gateway did not sign never verifies and is skipped. A real row whose
+    predecessor was deleted or edited no longer verifies either, so every later
+    reader fails closed.
+    """
+    import hmac
+
+    good: list[dict[str, Any]] = []
+    prev = ""
+    for row in rows:
+        sig = row.get("sig")
+        if isinstance(sig, str) and hmac.compare_digest(sig, _row_sig(key, prev, row)):
+            good.append(row)
+            prev = sig
+    return good
+
+
+def append_journal(entry: dict[str, Any]) -> None:
+    key = journal_key()
+    path = journal_path()
+    with _LOCK:
+        good = _verified(_raw_rows(), key)
+        entry["sig"] = _row_sig(key, good[-1]["sig"] if good else "", entry)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def read_journal() -> list[dict[str, Any]]:
+    """The signed rows only. Every RSI decision reads the journal through this."""
+    return _verified(_raw_rows(), journal_key())
+
+
+def journal_unverified() -> int:
+    """How many rows in the file do not verify: forged, edited, or cut from the chain."""
+    rows = _raw_rows()
+    return len(rows) - len(_verified(rows, journal_key()))
 
 
 def journal_state() -> list[dict[str, Any]]:
