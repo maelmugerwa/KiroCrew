@@ -67,6 +67,11 @@ def register(app: web.Application) -> None:
     app.router.add_post("/api/hooks/{hook_id}/toggle", handlers.api_hook_toggle)
     app.router.add_post("/api/hooks/{hook_id}/test", handlers.api_hook_test)
 
+    # RSI control: owner-only changes an enrolled RSI session may make, journaled.
+    from kiro_crew.dashboard.handlers import rsi_control
+
+    rsi_control.register(app)
+
     # Inbound webhook management (dashboard-authed — the webhook token itself
     # only ever authenticates POST /api/hooks/agent, never these).
     app.router.add_get("/api/webhooks", handlers.api_webhooks)
