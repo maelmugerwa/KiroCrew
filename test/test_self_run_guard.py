@@ -72,27 +72,74 @@ def test_bad_input_is_allowed():
     assert subprocess.run([sys.executable, str(GUARD), "--tool", "shell"], input="not json", text=True).returncode == 0
 
 
-def hook(matcher, payload, home, guard_present):
-    cmd = gh.hook_command(matcher, guard=str(home / "g.py"))
-    if guard_present:
-        (home / "g.py").write_text(GUARD.read_text())
-    elif (home / "g.py").exists():
-        (home / "g.py").unlink()
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), "SELF_RUN_GUARD_LOG": str(home / "log.jsonl"),
-           "SELF_RUN_GUARD_SESSIONS": str(home)}
+def _tree(tmp_path):
+    """A fake runtime root with one runtime copy: guard file and a python wrapper."""
+    root = (tmp_path / "runtime").resolve()
+    guard = root / "9.9.9" / gh.GUARD_TAIL.lstrip("/")
+    guard.parent.mkdir(parents=True)
+    guard.write_text(GUARD.read_text())
+    py = root / "9.9.9" / gh.PYTHON_TAIL.lstrip("/")
+    py.parent.mkdir(parents=True)
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    py.chmod(0o755)
+    pointer = tmp_path / "rsi-control" / "guard_path"
+    pointer.parent.mkdir()
+    return root, guard, pointer
+
+
+def hook(matcher, payload, tmp_path, root, pointer):
+    cmd = gh.hook_command(matcher, pointer=str(pointer), root=str(root))
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SELF_RUN_GUARD_LOG": str(tmp_path / "log.jsonl"),
+           "SELF_RUN_GUARD_SESSIONS": str(tmp_path)}
     return subprocess.run(["sh", "-c", cmd], input=json.dumps(payload), text=True, capture_output=True, env=env).returncode
 
 
-def test_the_hook_command_fails_closed_for_self_run_only(tmp_path):
-    cron = {"tool_name": "shell", "tool_input": {"command": "git push"}, "session_key": CRON}
-    cron_ls = {"tool_name": "shell", "tool_input": {"command": "ls"}, "session_key": "subagent:1", "parent_session_key": CRON}
-    other = {"tool_name": "shell", "tool_input": {"command": "grep cron:f0a35d16 x && git push"}, "session_key": OTHER}
-    assert hook("shell", cron, tmp_path, True) == 2
-    assert hook("shell", cron_ls, tmp_path, True) == 0
-    assert hook("shell", other, tmp_path, True) == 0
-    assert hook("shell", cron, tmp_path, False) == 2
-    assert hook("shell", cron_ls, tmp_path, False) == 2
-    assert hook("shell", other, tmp_path, False) == 0
+CRON_PUSH = {"tool_name": "shell", "tool_input": {"command": "git push"}, "session_key": CRON}
+CRON_LS = {"tool_name": "shell", "tool_input": {"command": "ls"}, "session_key": "subagent:1", "parent_session_key": CRON}
+OTHER_PUSH = {"tool_name": "shell", "tool_input": {"command": "grep cron:f0a35d16 x && git push"}, "session_key": OTHER}
+
+
+def outcomes(tmp_path, root, pointer):
+    return [hook("shell", p, tmp_path, root, pointer) for p in (CRON_PUSH, CRON_LS, OTHER_PUSH)]
+
+
+def test_the_pointer_runs_the_guard_in_any_runtime_version(tmp_path):
+    root, guard, pointer = _tree(tmp_path)
+    pointer.write_text(str(guard) + "\n")
+    assert outcomes(tmp_path, root, pointer) == [2, 0, 0]
+
+
+@pytest.mark.parametrize("case", ["missing", "outside_root", "symlink", "dotdot", "wrong_file", "empty"])
+def test_a_bad_pointer_fails_closed_for_self_run_only(tmp_path, case):
+    root, guard, pointer = _tree(tmp_path)
+    if case == "outside_root":
+        fake = tmp_path / "elsewhere" / gh.GUARD_TAIL.lstrip("/")
+        fake.parent.mkdir(parents=True)
+        fake.write_text("import sys; sys.exit(0)\n")
+        pointer.write_text(str(fake))
+    elif case == "symlink":
+        link = root / "8.8.8" / gh.GUARD_TAIL.lstrip("/")
+        link.parent.mkdir(parents=True)
+        link.symlink_to(guard)
+        pointer.write_text(str(link))
+    elif case == "dotdot":
+        pointer.write_text(str(root / "9.9.9" / ".." / "9.9.9") + gh.GUARD_TAIL)
+    elif case == "wrong_file":
+        pointer.write_text(str(guard.parent / "other.py"))
+    elif case == "empty":
+        pointer.write_text("")
+    assert outcomes(tmp_path, root, pointer) == [2, 2, 0]
+
+
+def test_the_gateway_writes_the_pointer_to_its_own_guard(tmp_path, monkeypatch):
+    from kiro_crew import rsi_control as rc
+
+    monkeypatch.setattr(rc, "config_dir", lambda: tmp_path)
+    assert gh.write_pointer() == "" and not gh.pointer_path().exists()
+    written = gh.write_pointer(root=str(GUARD.resolve().parent.parent))
+    assert written == str((GUARD).resolve())
+    assert gh.pointer_path().read_text().strip() == written
+    assert gh.pointer_path().parent == (tmp_path / "rsi-control").resolve()
 
 
 def test_the_hook_file_names_all_guard_hooks():

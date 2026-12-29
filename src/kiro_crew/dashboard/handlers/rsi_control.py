@@ -836,6 +836,12 @@ async def api_rsi_whoami(request: web.Request) -> web.Response:
 
 
 def register(app: web.Application) -> None:
+    try:
+        from kiro_crew.rsi_guard_hooks import write_pointer
+
+        write_pointer()
+    except Exception:  # noqa: BLE001 - a missing pointer only stops the self-run, never a route
+        logger.warning("rsi control: could not write the self-run guard pointer", exc_info=True)
     ops = _ops()
     for name, op in ops.items():
         app.router.add_route(op.method, op.path, _handler_for(name))
