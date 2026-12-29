@@ -302,6 +302,25 @@ def _protected_servers() -> set[str]:
     return set(CONTROL_PLANE_SERVERS) | set(mcp_gateway_backends_granted())
 
 
+def _squash(text: str) -> str:
+    return "".join(ch for ch in text.casefold() if ch.isascii() and ch.isalnum())
+
+
+def _is_protected(name: str) -> bool:
+    """Whether *name*, in any spelling or alias, is a Kiro Crew or SSH-agent server.
+
+    Compared with case, punctuation and the ``@scope/`` alias folded away, so
+    ``@kirocrew/core``, ``KIROCREW-core`` and ``slack_mcp`` match their real names.
+    """
+    from kiro_crew.mcp_utils import mcp_server_alias
+
+    protected = {_squash(p) for p in _protected_servers()}
+    return any(
+        "kirocrew" in _squash(form) or _squash(form) in protected
+        for form in (name, mcp_server_alias(name))
+    )
+
+
 def _refusal(op: str, body: dict[str, Any] | None, mi: dict[str, str], actor: str) -> web.Response | None:
     """The protections every non-owner RSI change passes."""
     body = body or {}
@@ -315,7 +334,7 @@ def _refusal(op: str, body: dict[str, Any] | None, mi: dict[str, str], actor: st
     elif op == "mcp.remove" and isinstance(body.get("name"), str):
         names = [body["name"]]
     for n in names:
-        if n in _protected_servers() or n.startswith("kirocrew"):
+        if _is_protected(n):
             return _deny("rsi_protected_server", detail=f"'{n}' is a Kiro Crew or SSH-agent server")
     if op in ("hooks.update", "hooks.delete", "hooks.toggle", "mcp.update", "mcp.remove"):
         hooks, servers = _rsi_owned()
@@ -405,6 +424,7 @@ async def run_change(
     undoes: str | None = None,
 ) -> tuple[web.StreamResponse, dict[str, Any]]:
     op = _ops()[op_name]
+    rc.journal_key()  # no signing key, no change: a change that cannot be journaled is refused
     refusal = _refusal(op_name, body, match_info, actor)
     if refusal is not None:
         return refusal, {}
@@ -662,7 +682,7 @@ async def api_rsi_journal(request: web.Request) -> web.Response:
     actor, denied = await _authorize(request, undo=True)
     if denied is not None:
         return denied
-    return web.json_response({"entries": rc.redact(rc.journal_state())})
+    return web.json_response({"entries": rc.redact(rc.journal_state()), "unverified_rows": rc.journal_unverified()})
 
 
 async def api_rsi_enroll(request: web.Request) -> web.Response:
