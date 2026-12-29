@@ -24,8 +24,6 @@ from kiro_crew.internal_caller_pool import peer_identity_executor
 
 logger = logging.getLogger(__name__)
 
-_MAX_BODY = 256 * 1024
-
 _HOOK_FIELDS = (
     "name",
     "command",
@@ -69,7 +67,7 @@ def _ops() -> dict[str, _Op]:
     from kiro_crew.dashboard.handlers import hooks_scripts as h
     from kiro_crew.dashboard.handlers import mcp as m
     from kiro_crew.dashboard.handlers import mcp_custom as mc
-    from kiro_crew.dashboard.handlers.cron_lessons import api_lessons_create, api_lessons_delete
+    from kiro_crew.dashboard.handlers import cron as c
 
     return {
         "hooks.create": _Op("POST", "/api/rsi/hooks", "hooks.create", "hooks", h.api_hooks_create),
@@ -79,8 +77,8 @@ def _ops() -> dict[str, _Op]:
         "mcp.add": _Op("POST", "/api/rsi/mcp/custom", "mcp_custom_add", "mcp", mc.api_mcp_custom_add),
         "mcp.update": _Op("PUT", "/api/rsi/mcp/custom/{name}", "mcp_custom_update", "mcp", mc.api_mcp_custom_update),
         "mcp.remove": _Op("POST", "/api/rsi/mcp/remove", "mcp_remove", "mcp", m.api_mcp_remove),
-        "lessons.add": _Op("POST", "/api/rsi/lessons", None, "lessons", api_lessons_create),
-        "lessons.remove": _Op("DELETE", "/api/rsi/lessons", None, "lessons", api_lessons_delete),
+        "lessons.add": _Op("POST", "/api/rsi/lessons", None, "lessons", c.api_lessons_create),
+        "lessons.remove": _Op("DELETE", "/api/rsi/lessons", None, "lessons", c.api_lessons_delete),
     }
 
 
@@ -300,7 +298,7 @@ async def _read_body(request: web.Request) -> tuple[dict[str, Any] | None, web.R
         return None, None
     from kiro_crew.dashboard.handlers._shared_request_body import read_bounded_json
 
-    return await read_bounded_json(request, _MAX_BODY)
+    return await read_bounded_json(request)
 
 
 async def _response_json(resp: web.StreamResponse) -> Any:

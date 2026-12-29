@@ -168,6 +168,8 @@ _CAP_REASONS = {
 _CAP_REGISTER: dict[str, tuple[str, str]] = {
     # Pre-existing capped sites -- the bounded read's live consumers.
     "chat_pins.py::api_chat_pins_create": ("<default>", _BOUNDED_BY_DEFAULT),
+    # An RSI change body is one hook, one MCP server spec or one lesson.
+    "handlers/rsi_control.py::_read_body": ("<default>", _BOUNDED_BY_DEFAULT),
     # Every milestones POST body is an id, an action and a surface name.
     "milestones_api.py::_body": ("<default>", _BOUNDED_CONTROL_FIELDS),
     # A checklist tick is one task id and one boolean, so the shared default
