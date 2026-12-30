@@ -871,9 +871,12 @@ def test_f3_only_the_owner_removes_a_cron_job(home, monkeypatch):
 def test_f5_a_cron_run_changes_nothing_unless_every_guard_hook_is_in_place(home, monkeypatch):
     rc.enroll_cron_job("f0a35d16", by="owner", expires_at=rc._now() + 3600)
 
+    monkeypatch.setattr(h, "_run_background_jobs", lambda keys: 0)
+
     def create(prefill):
         app, store = _app(monkeypatch, (CRON_RUN, "attested"))
         store.update(prefill)
+        app["state"].subagents = _Subs([_Run("f", FINISH, shells=1)])
         return asyncio.run(_call(app, "POST", "/api/rsi/hooks", {"name": "x", "event": "Stop"}))[:2]
 
     status, body = create({})
@@ -913,3 +916,94 @@ def test_f6_a_copy_of_a_guarded_server_is_refused(monkeypatch, op, body, mi):
 def test_f6_an_unrelated_server_is_allowed(monkeypatch):
     monkeypatch.setattr(h, "_mcp_snapshot", lambda: {"slack-mcp": {"command": "/bin/srv", "args": ["--x"]}})
     assert h._refusal("mcp.add", {"servers": {"weather": {"command": "/bin/weather"}}}, {}, RSI) is None
+
+
+# ── Only the finish sub-agent of a cron run may change anything ────────────
+
+
+class _Call:
+    def __init__(self, shell=True):
+        self.is_shell = shell
+
+
+class _Tracker:
+    def __init__(self, calls):
+        self._calls = calls
+
+    def states(self):
+        return [(str(n), c) for n, c in enumerate(self._calls)]
+
+
+class _Run:
+    def __init__(self, rid, task, parent=CRON_RUN, shells=0, done=False, other=0):
+        self.id, self.task, self.parent_session_key, self.root_session_key = rid, task, parent, parent
+        self.done, self.conversation_key = done, ""
+        self._tool_tracker = _Tracker([_Call() for _ in range(shells)] + [_Call(shell=False) for _ in range(other)])
+
+
+class _Subs:
+    def __init__(self, runs):
+        self._agents = {r.id: r for r in runs}
+
+
+FINISH = "RSI self-run step: finish. Follow the finish section. Prepare result: {}."
+TRIAL = "RSI self-run trial. Lane loop. Seed text."
+
+
+def _cron_create(monkeypatch, runs, jobs=0, subs=None):
+    rc.enroll_cron_job("f0a35d16", by="owner", expires_at=rc._now() + 3600)
+    monkeypatch.setattr(h, "_run_background_jobs", lambda keys: jobs)
+    app, store = _app(monkeypatch, (CRON_RUN, "attested"))
+    store.update(_guards())
+    app["state"].subagents = subs if subs is not None else _Subs(runs)
+    return asyncio.run(_call(app, "POST", "/api/rsi/hooks", {"name": "x", "event": "Stop"}))[:2]
+
+
+def _refusals():
+    return [r for r in rc.read_journal() if r.get("op") == "refused"]
+
+
+def test_the_finish_sub_agent_with_the_one_shell_call_may_change(home, monkeypatch):
+    status, body = _cron_create(monkeypatch, [_Run("f", FINISH, shells=1), _Run("p", "RSI self-run step: prepare.", done=True)])
+    assert status == 200, body
+    assert _refusals() == []
+
+
+@pytest.mark.parametrize("name,runs,jobs", [
+    ("trial in flight, finish idle", [_Run("f", FINISH), _Run("t", TRIAL, shells=1)], 0),
+    ("trial and finish both in flight (timing)", [_Run("f", FINISH, shells=1), _Run("t", TRIAL, shells=1)], 0),
+    ("trial whose seed starts like finish (task text)", [_Run("f", FINISH), _Run("t", FINISH + " " + TRIAL, shells=1)], 0),
+    ("trial that quotes finish text, no finish", [_Run("t", TRIAL + " " + FINISH, shells=1)], 0),
+    ("prepare in flight", [_Run("f", FINISH), _Run("p", "RSI self-run step: prepare.", shells=1)], 0),
+    ("the run turn itself: no sub-agent shell in flight", [_Run("f", FINISH)], 0),
+    ("two shell calls in the finish sub-agent", [_Run("f", FINISH, shells=2)], 0),
+    ("finish shell plus a trial non-shell call", [_Run("f", FINISH, shells=1), _Run("t", TRIAL, other=1)], 0),
+    ("a background job is live in the run", [_Run("f", FINISH, shells=1)], 1),
+    ("finish of another run", [_Run("f", FINISH, parent="cron:f0a35d16:99999999", shells=1)], 0),
+])
+def test_every_other_caller_in_a_cron_run_is_refused_and_recorded(home, monkeypatch, name, runs, jobs):
+    status, body = _cron_create(monkeypatch, runs, jobs=jobs)
+    assert status == 403 and body.get("code") == "rsi_not_finish", (name, body)
+    [row] = _refusals()
+    assert row["actor"] == CRON_RUN and row["code"] == "rsi_not_finish" and row["status"] == 403
+
+
+def test_unreadable_run_state_is_refused(home, monkeypatch):
+    status, body = _cron_create(monkeypatch, [], subs=object())
+    assert status == 403 and "unreadable" in body.get("error", "")
+
+
+def test_a_chat_is_not_held_to_the_finish_rule(home, monkeypatch):
+    rc.enroll(RSI, by="owner")
+    app, _ = _app(monkeypatch, (RSI, "attested"))
+    assert asyncio.run(_call(app, "POST", "/api/rsi/hooks", {"name": "x", "event": "Stop"}))[0] == 200
+
+
+def test_other_refusals_are_recorded(home, monkeypatch):
+    rc.enroll_cron_job("f0a35d16", by="owner", expires_at=rc._now() + 3600)
+    assert _enroll(monkeypatch, CRON_RUN, {"session_key": "dashboard:x"})[0] == 403
+    assert [r["code"] for r in _refusals()] == ["rsi_not_finish"]
+    monkeypatch.setattr(h, "_cron_caller_refusal", lambda state, key: "")
+    assert _enroll(monkeypatch, CRON_RUN, {"session_key": "dashboard:x"})[0] == 403
+    assert [r["code"] for r in _refusals()] == ["rsi_not_finish", "rsi_cron_cannot_enroll"]
+    assert not rc.is_enrolled("dashboard:x")

@@ -109,6 +109,11 @@ async def _authorize(request: web.Request, *, undo: bool = False) -> tuple[str |
         _sel(caller=declared, operation="rsi_control", outcome="denied", resources=path, error="declared key is not the caller's session")
         return None, _deny("rsi_session_mismatch")
     if key and rc.is_enrolled(key):
+        if _is_cron_actor(key):
+            why = _cron_caller_refusal(request.app["state"], key)
+            if why:
+                _record_refusal(key, path, "rsi_not_finish", why)
+                return None, _deny("rsi_not_finish", detail=why)
         return key, None
     if undo and key is None and reason == "no_session":
         from kiro_crew.member_memory_auth import local_owner_bootstrap_provenance
@@ -116,7 +121,67 @@ async def _authorize(request: web.Request, *, undo: bool = False) -> tuple[str |
         if await loop.run_in_executor(peer_identity_executor(), local_owner_bootstrap_provenance, request):
             return "host", None
     _sel(caller=key or declared or "unknown", operation="rsi_control", outcome="denied", resources=path, error=f"not an enrolled RSI session ({reason})")
+    if key and _is_cron_actor(key):
+        _record_refusal(key, path, "rsi_not_enrolled", reason)
     return None, _deny("rsi_not_enrolled", detail=f"not an enrolled RSI session ({reason})")
+
+
+#: A cron run's change rights belong to its finish sub-agent alone: the one sub-agent of the run whose task
+#: starts with this line.
+FINISH_PREFIX = "RSI self-run step: finish."
+
+
+def _run_subagents(state: Any, key: str) -> list[Any]:
+    agents = getattr(getattr(state, "subagents", None), "_agents", None)
+    if not isinstance(agents, dict):
+        raise LookupError("sub-agent table unreadable")
+    return [i for i in list(agents.values())
+            if key in (getattr(i, "parent_session_key", ""), getattr(i, "root_session_key", ""))]
+
+
+def _run_background_jobs(run_keys: set[str]) -> int:
+    from kiro_crew.agent_sdk.background_tasks import STORE
+
+    return sum(1 for sid in STORE.live_session_ids() if STORE.session_key_of(sid) in run_keys
+               for t in STORE.tasks(sid) if t.live)
+
+
+def _cron_caller_refusal(state: Any, key: str) -> str:
+    """Why a call from cron run *key* is refused, or ``""`` when its finish sub-agent made it.
+
+    The kernel names the run, not the sub-agent (they share one engine process), so the call is tied to
+    the one tool call in flight in the run (any kind, so a call not marked as shell still counts). Refused:
+    no such call or more than one, a call that is not
+    the finish sub-agent's, a run with more than one sub-agent whose task starts like finish, a live
+    background job in the run, or any state that cannot be read.
+    """
+    try:
+        runs = _run_subagents(state, key)
+        finishers = [i for i in runs if str(getattr(i, "task", "")).lstrip().startswith(FINISH_PREFIX)]
+        shells = [i for i in runs if not getattr(i, "done", False)
+                  for _ in i._tool_tracker.states()]
+        run_keys = {key} | {f"subagent:{i.id}" for i in runs} | {str(getattr(i, "conversation_key", "") or "") for i in runs}
+        jobs = _run_background_jobs(run_keys - {""})
+    except Exception as exc:  # noqa: BLE001 - unknown state refuses
+        return f"run state unreadable: {type(exc).__name__}"
+    if len(finishers) != 1:
+        return f"{len(finishers)} finish sub-agents in this run; exactly 1 may change anything"
+    if jobs:
+        return f"{jobs} background job(s) live in this run"
+    if len(shells) != 1:
+        return f"{len(shells)} tool calls in flight in this run; the caller is not known"
+    if shells[0] is not finishers[0]:
+        return "the call in flight is not the finish sub-agent's"
+    return ""
+
+
+def _record_refusal(actor: str, path: str, code: str, why: str) -> None:
+    """A signed journal row for every refused call, so refusals are on the record."""
+    try:
+        rc.append_journal({"id": rc.new_entry_id(), "at": rc.at_iso(), "actor": actor, "op": "refused",
+                           "path": path, "code": code, "why": why[:300], "status": 403})
+    except Exception:  # noqa: BLE001 - a journal that cannot be written must not open the call
+        logger.warning("rsi control: refusal not journaled", exc_info=True)
 
 
 # ── Sub-requests ───────────────────────────────────────────────────────────
@@ -492,6 +557,7 @@ async def run_change(
     if refusal is None and _is_cron_actor(actor):
         refusal = _guard_set_refusal(await _snapshot("hooks", request))
     if refusal is not None:
+        _record_refusal(str(actor), request.path, op_name, refusal.text[:300] if refusal.text else "")
         return refusal, {}
     if op_name == "lessons.remove" and actor != "owner":
         body, refusal = await _lesson_remove_body(request, actor, body or {})
@@ -794,6 +860,7 @@ async def api_rsi_enroll(request: web.Request) -> web.Response:
     if err is not None:
         return err
     if _is_cron_actor(actor) or rc.cron_job_of(actor) is not None:
+        _record_refusal(str(actor), request.path, "rsi_cron_cannot_enroll", request.method)
         return _deny("rsi_cron_cannot_enroll", detail="a cron run may not enroll, renew or remove anything")
     job = (body or {}).get("cron_job")
     if job is not None:
